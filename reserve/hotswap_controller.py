@@ -1,72 +1,59 @@
 """DIMAGGI Reserve — Hot-Swap & Redundancy Controller for Coherent Clusters.
 
 Zero-dependency Python 3 stdlib implementation enforcing the Coherent Clusters
-standard:
-- Counts capacity as coherent clusters with qualifying scale-up/scale-out
-  fabrics, never as raw accelerator counts across disconnected sites.
-- Refuses NaN, Inf, negative, multi-site, or unqualified fabric inputs.
+standard and Contract v1 fabric qualification:
+- Counts capacity as coherent clusters with qualifying scale-up, scale-out,
+  oversubscription, and checkpoint fabrics, never raw accelerator counts across
+  disconnected sites.
+- Evaluates the four explicit raw fabric inputs (``scale_up_domain``,
+  ``scale_out_gbps_per_accel``, ``oversubscription``,
+  ``checkpoint_gbps_per_accel``) against mandatory ``workload_requirements``
+  through local ``check_workload_requirements`` (Contract v1) with no defaults
+  and no silent coercion.
+- Refuses NaN, Inf, negative, multi-site, empty/null requirements, or
+  unqualified fabric inputs with structured ``FabricQualificationError``
+  reason codes.
 - Labels all modeled/projected outputs explicitly as SIMULATED.
 - Emits immutable SHA-256 hash-chained receipts for every state transition.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
-import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
+import hashlib
+import json
+import math
 from typing import Any, Mapping, Sequence
 
-FABRIC_ASSUMPTIONS_DATE = "2026-12-08"
+try:
+    from .fabric_contract import CONTRACT_VERSION, check_workload_requirements
+except ImportError:  # pragma: no cover - direct script execution
+    from fabric_contract import CONTRACT_VERSION, check_workload_requirements
+
+FABRIC_ASSUMPTIONS_DATE = "2026-12-12"
 GENESIS_HASH = "0" * 64
 
-# Dated fabric qualification parameters (2026-12-08, SIMULATED baselines).
-QUALIFYING_SCALE_OUT_FABRICS: Mapping[str, Mapping[str, Any]] = {
-    "infiniband_ndr": {
-        "bw_gbps_per_gpu": 400.0,
-        "oversubscription": "1:1",
-        "congestion_control": "adaptive_routing_cc",
-        "scale_up_domain": "nvlink_nvswitch",
-        "baseline_goodput_ratio": 0.94,
-    },
-    "infiniband_xdr": {
-        "bw_gbps_per_gpu": 800.0,
-        "oversubscription": "1:1",
-        "congestion_control": "adaptive_routing_cc",
-        "scale_up_domain": "nvlink_nvswitch",
-        "baseline_goodput_ratio": 0.96,
-    },
-    "roce_v2_dcqcn": {
-        "bw_gbps_per_gpu": 400.0,
-        "oversubscription": "1:1",
-        "congestion_control": "dcqcn_ecn_pfc",
-        "scale_up_domain": "nvlink_nvswitch",
-        "baseline_goodput_ratio": 0.90,
-    },
-    "ultra_ethernet": {
-        "bw_gbps_per_gpu": 400.0,
-        "oversubscription": "1:1",
-        "congestion_control": "uec_packet_spray",
-        "scale_up_domain": "ualink",
-        "baseline_goodput_ratio": 0.93,
-    },
-    "tpu_ici_ocs": {
-        "bw_gbps_per_gpu": 400.0,
-        "oversubscription": "1:1",
-        "congestion_control": "optical_circuit_switch",
-        "scale_up_domain": "tpu_ici_slice",
-        "baseline_goodput_ratio": 0.95,
-    },
-}
-
-NON_QUALIFYING_FABRICS = frozenset({"ethernet_tcp_only", "none", ""})
-
-# Dated reliability & ETTR model assumptions (2026-12-08, SIMULATED).
+# Dated reliability & ETTR model assumptions (2026-12-12, SIMULATED).
 SIMULATED_NODE_FAILURE_PROB = 0.015
 SIMULATED_COLD_ETTR_MINUTES = 45.0
 SIMULATED_HOTSWAP_ETTR_MINUTES = 3.5
+SIMULATED_BASELINE_GOODPUT_RATIO = 0.94
+
+
+class FabricQualificationError(ValueError):
+    """Raised when coherent-fabric qualification fails under Contract v1.
+
+    Subclasses ``ValueError`` and carries the exact machine-readable
+    ``reason_code`` returned by ``check_workload_requirements`` (or
+    ``"multi_site_fabric"`` when ``single_coherent_fabric`` is not ``True``).
+    """
+
+    def __init__(self, reason_code: str, message: str | None = None) -> None:
+        self.reason_code = reason_code
+        detail = message or f"Refused: fabric qualification failed (reason_code={reason_code})"
+        super().__init__(detail)
 
 
 def _validate_positive_int(value: Any, name: str, minimum: int = 1) -> int:
@@ -104,24 +91,49 @@ def _validate_finite_float(
 
 
 def _validate_coherent_fabric(
-    single_coherent_fabric: Any, scale_out_fabric: Any
-) -> tuple[str, Mapping[str, Any]]:
+    *,
+    single_coherent_fabric: Any,
+    scale_up_domain: Any,
+    scale_out_gbps_per_accel: Any,
+    oversubscription: Any,
+    checkpoint_gbps_per_accel: Any,
+    workload_requirements: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Validate explicit raw fabric parameters via Contract v1 check_workload_requirements.
+
+    No defaults and no ``int()``/``float()`` coercion are applied before
+    ``check_workload_requirements``. Raises ``FabricQualificationError`` with
+    the exact Contract v1 ``reason_code`` on any refusal.
+    """
+    raw_fabric: dict[str, Any] = {
+        "scale_up_domain": scale_up_domain,
+        "scale_out_gbps_per_accel": scale_out_gbps_per_accel,
+        "oversubscription": oversubscription,
+        "checkpoint_gbps_per_accel": checkpoint_gbps_per_accel,
+    }
+    qualifies, reason_code = check_workload_requirements(raw_fabric, workload_requirements)
+    if not qualifies:
+        code = reason_code or "fabric_invalid"
+        raise FabricQualificationError(
+            code,
+            f"Refused: coherent fabric failed Contract v1 check (reason_code={code})",
+        )
     if single_coherent_fabric is not True:
-        raise ValueError(
-            "Refused: single_coherent_fabric must be True; multi-site or "
-            "disconnected inventory is not a coherent cluster."
+        raise FabricQualificationError(
+            "multi_site_fabric",
+            "Refused: single_coherent_fabric must be True (reason_code=multi_site_fabric); "
+            "multi-site or disconnected inventory is not a coherent cluster.",
         )
-    if not isinstance(scale_out_fabric, str):
-        raise ValueError(
-            f"Refused: scale_out_fabric must be a string, got {type(scale_out_fabric).__name__}"
-        )
-    normalized = scale_out_fabric.strip().lower()
-    if normalized in NON_QUALIFYING_FABRICS or normalized not in QUALIFYING_SCALE_OUT_FABRICS:
-        raise ValueError(
-            f"Refused: scale_out_fabric '{scale_out_fabric}' does not qualify "
-            "for coherent cluster hot-swap capacity."
-        )
-    return normalized, QUALIFYING_SCALE_OUT_FABRICS[normalized]
+    effective_scale_out = float(scale_out_gbps_per_accel) / float(oversubscription)
+    return {
+        "single_coherent_fabric": True,
+        "scale_up_domain": scale_up_domain,
+        "scale_out_gbps_per_accel": scale_out_gbps_per_accel,
+        "oversubscription": oversubscription,
+        "effective_scale_out_gbps_per_accel": round(effective_scale_out, 6),
+        "checkpoint_gbps_per_accel": checkpoint_gbps_per_accel,
+        "workload_requirements": dict(workload_requirements),  # type: ignore[arg-type]
+    }
 
 
 def _binomial_cdf(n: int, k: int, p: float) -> float:
@@ -138,13 +150,22 @@ def size_hotswap_pool(
     target_availability_nines: float,
     failure_domains: int,
     single_coherent_fabric: bool,
-    scale_out_fabric: str,
+    scale_up_domain: int,
+    scale_out_gbps_per_accel: float | int,
+    oversubscription: float | int,
+    checkpoint_gbps_per_accel: float | int | None,
+    workload_requirements: Mapping[str, Any] | None,
     raw_price_per_gpu_hr: float,
+    *,
+    baseline_goodput_ratio: float = SIMULATED_BASELINE_GOODPUT_RATIO,
 ) -> dict[str, Any]:
     """Size an N+K hot-spare pool across distinct failure domains.
 
-    Refuses non-finite/negative inputs, non-coherent multi-site inventories,
-    non-qualifying fabrics, and single-domain pools (failure_domains < 2).
+    Requires the four explicit raw fabric inputs (``scale_up_domain``,
+    ``scale_out_gbps_per_accel``, ``oversubscription``,
+    ``checkpoint_gbps_per_accel``) and mandatory ``workload_requirements``
+    (no defaults), verified through ``_validate_coherent_fabric`` ->
+    ``check_workload_requirements`` (Contract v1).
     Returns reserve overhead in $/useful GPU-hr and projected ETTR improvement
     explicitly labeled SIMULATED.
     """
@@ -157,10 +178,21 @@ def size_hotswap_pool(
         max_value=6.0,
     )
     domains = _validate_positive_int(failure_domains, "failure_domains", minimum=2)
-    fabric_key, fabric_spec = _validate_coherent_fabric(
-        single_coherent_fabric, scale_out_fabric
+    fabric_summary = _validate_coherent_fabric(
+        single_coherent_fabric=single_coherent_fabric,
+        scale_up_domain=scale_up_domain,
+        scale_out_gbps_per_accel=scale_out_gbps_per_accel,
+        oversubscription=oversubscription,
+        checkpoint_gbps_per_accel=checkpoint_gbps_per_accel,
+        workload_requirements=workload_requirements,
     )
     raw_price = _validate_finite_float(raw_price_per_gpu_hr, "raw_price_per_gpu_hr")
+    baseline_goodput = _validate_finite_float(
+        baseline_goodput_ratio,
+        "baseline_goodput_ratio",
+        min_value=0.01,
+        max_value=1.0,
+    )
 
     target_availability = 1.0 - (10.0 ** (-nines))
 
@@ -194,7 +226,6 @@ def size_hotswap_pool(
         and (spare_nodes < 2 or max_spares_per_domain < spare_nodes)
     )
 
-    baseline_goodput = float(fabric_spec["baseline_goodput_ratio"])
     raw_active_gpus = nodes * gpus
     raw_spare_gpus = spare_nodes * gpus
     total_raw_gpus = raw_active_gpus + raw_spare_gpus
@@ -215,11 +246,11 @@ def size_hotswap_pool(
 
     return {
         "qualification_status": "SIMULATED",
+        "contract_version": CONTRACT_VERSION,
         "fabric_assumptions_date": FABRIC_ASSUMPTIONS_DATE,
         "fabric_assumptions": {
-            "single_coherent_fabric": True,
-            "scale_out_fabric": fabric_key,
-            **dict(fabric_spec),
+            **fabric_summary,
+            "baseline_goodput_ratio": baseline_goodput,
         },
         "coherent_nodes": nodes,
         "spare_nodes": spare_nodes,
@@ -417,14 +448,25 @@ class HotSwapStateMachine:
         faulty_node_id: str,
         spare_node_id: str,
         single_coherent_fabric: bool,
-        scale_out_fabric: str,
+        scale_up_domain: int,
+        scale_out_gbps_per_accel: float | int,
+        oversubscription: float | int,
+        checkpoint_gbps_per_accel: float | int | None,
+        workload_requirements: Mapping[str, Any] | None,
         spare_fabric_healthy: bool,
         spare_rail_link_gbps: float,
         checkpoint_drain_ok: bool,
         post_cutover_goodput_ratio: float,
         min_goodput_threshold: float = 0.85,
     ) -> HotSwapResult:
-        """Execute a deterministic fail-closed hot-swap cutover."""
+        """Execute a deterministic fail-closed hot-swap cutover.
+
+        Requires explicit raw fabric parameters (``scale_up_domain``,
+        ``scale_out_gbps_per_accel``, ``oversubscription``,
+        ``checkpoint_gbps_per_accel``) and mandatory ``workload_requirements``
+        (no defaults), verified through ``_validate_coherent_fabric`` ->
+        ``check_workload_requirements`` (Contract v1).
+        """
         if not isinstance(faulty_node_id, str) or not faulty_node_id.strip():
             raise ValueError("faulty_node_id must be a non-empty string")
         if not isinstance(spare_node_id, str) or not spare_node_id.strip():
@@ -432,8 +474,13 @@ class HotSwapStateMachine:
         if faulty_node_id.strip() == spare_node_id.strip():
             raise ValueError("spare_node_id must be distinct from faulty_node_id")
 
-        fabric_key, fabric_spec = _validate_coherent_fabric(
-            single_coherent_fabric, scale_out_fabric
+        fabric_summary = _validate_coherent_fabric(
+            single_coherent_fabric=single_coherent_fabric,
+            scale_up_domain=scale_up_domain,
+            scale_out_gbps_per_accel=scale_out_gbps_per_accel,
+            oversubscription=oversubscription,
+            checkpoint_gbps_per_accel=checkpoint_gbps_per_accel,
+            workload_requirements=workload_requirements,
         )
         rail_gbps = _validate_finite_float(
             spare_rail_link_gbps, "spare_rail_link_gbps", allow_zero=True
@@ -458,7 +505,7 @@ class HotSwapStateMachine:
         # Reset machine state for this cutover run.
         self._state = HotSwapState.IDLE
         self._receipts = []
-        required_bw = float(fabric_spec["bw_gbps_per_gpu"])
+        required_bw = float(fabric_summary["scale_out_gbps_per_accel"])
 
         # 1. DETECT
         self._transition(
@@ -468,7 +515,8 @@ class HotSwapStateMachine:
                 "cluster_id": self.cluster_id,
                 "faulty_node_id": faulty_node_id,
                 "spare_node_id": spare_node_id,
-                "scale_out_fabric": fabric_key,
+                "contract_version": CONTRACT_VERSION,
+                "fabric_assumptions": fabric_summary,
                 "qualification": "SIMULATED",
             },
         )

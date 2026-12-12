@@ -1,24 +1,383 @@
-"""Unit tests for DIMAGGI Reserve (Hot-Swap & Redundancy Controller)."""
+"""Unit, conformance, call-site, and regression tests for DIMAGGI Reserve.
+
+Contract v1 conformance vectors:
+- Contract version: 1
+- Conformance vector file: reserve/conformance/workload_requirements.json
+- Copied verbatim from: fabric/conformance/workload_requirements.json
+- Upstream source commit: usable-compute#11 @ 40940f7cf05c4790204da7628069995ea40ad269
+"""
 
 from __future__ import annotations
 
+import ast
+from dataclasses import replace
+import inspect
+import json
 import math
+from pathlib import Path
 import sys
 import unittest
-from dataclasses import replace
-from pathlib import Path
+from unittest import mock
 
-_THIS_DIR = Path(__file__).resolve().parent
-if str(_THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(_THIS_DIR))
+_RESERVE_DIR = Path(__file__).resolve().parent
+try:
+    from reserve import hotswap_controller  # noqa: E402
+except ImportError:  # pragma: no cover - direct script execution
+    if str(_RESERVE_DIR) not in sys.path:
+        sys.path.insert(0, str(_RESERVE_DIR))
+    import hotswap_controller  # type: ignore[no-redef]  # noqa: E402
 
-from hotswap_controller import (  # noqa: E402
-    FABRIC_ASSUMPTIONS_DATE,
-    HotSwapState,
-    HotSwapStateMachine,
-    size_hotswap_pool,
-    verify_receipt_chain,
-)
+CONTRACT_VERSION = hotswap_controller.CONTRACT_VERSION
+FABRIC_ASSUMPTIONS_DATE = hotswap_controller.FABRIC_ASSUMPTIONS_DATE
+FabricQualificationError = hotswap_controller.FabricQualificationError
+HotSwapState = hotswap_controller.HotSwapState
+HotSwapStateMachine = hotswap_controller.HotSwapStateMachine
+check_workload_requirements = hotswap_controller.check_workload_requirements
+size_hotswap_pool = hotswap_controller.size_hotswap_pool
+verify_receipt_chain = hotswap_controller.verify_receipt_chain
+
+CONFORMANCE_VECTORS_PATH = _RESERVE_DIR / "conformance" / "workload_requirements.json"
+CONFORMANCE_SOURCE_PATH = "fabric/conformance/workload_requirements.json"
+CONFORMANCE_SOURCE_COMMIT = "40940f7cf05c4790204da7628069995ea40ad269"
+
+# ASSUMPTION (SIMULATED, 2026-12-12): explicit coherent-cluster workload
+# requirements for reserve sizing and hot-swap cutover unit tests.
+TEST_RESERVE_REQUIREMENTS = {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100.0,
+    "min_checkpoint_gbps_per_accel": 1.0,
+    "max_oversubscription": 2.0,
+}
+
+QUALIFIED_NDR_FABRIC = {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 400.0,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 2.0,
+}
+
+QUALIFIED_XDR_FABRIC = {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800.0,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 4.0,
+}
+
+
+def _decode_conformance_value(value):
+    if value == "NaN":
+        return float("nan")
+    if isinstance(value, dict):
+        return {k: _decode_conformance_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_decode_conformance_value(v) for v in value]
+    return value
+
+
+class TestContractV1Conformance(unittest.TestCase):
+    """Verify local check_workload_requirements matches all 22 Contract v1 vectors."""
+
+    def test_contract_version_and_provenance(self) -> None:
+        self.assertEqual(CONTRACT_VERSION, 1)
+        payload = json.loads(CONFORMANCE_VECTORS_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(len(payload["cases"]), 22)
+        self.assertEqual(CONFORMANCE_SOURCE_PATH, "fabric/conformance/workload_requirements.json")
+        self.assertEqual(
+            CONFORMANCE_SOURCE_COMMIT,
+            "40940f7cf05c4790204da7628069995ea40ad269",
+        )
+        self.assertFalse(hasattr(hotswap_controller, "QUALIFYING_SCALE_OUT_FABRICS"))
+
+    def test_all_22_conformance_rows(self) -> None:
+        payload = json.loads(CONFORMANCE_VECTORS_PATH.read_text(encoding="utf-8"))
+        cases = payload["cases"]
+        self.assertEqual(len(cases), 22)
+
+        for row in cases:
+            case_id = row["id"]
+            fabric = _decode_conformance_value(row["fabric"])
+            requirements = _decode_conformance_value(row["requirements"])
+            expected_qualifies = row["expected"]["qualifies"]
+            expected_reason = row["expected"]["reason_code"]
+
+            with self.subTest(case_id=case_id):
+                qualifies, reason_code = check_workload_requirements(fabric, requirements)
+                self.assertIs(qualifies, expected_qualifies)
+                self.assertEqual(reason_code, expected_reason)
+
+    def test_no_defaults_on_fabric_params_or_requirements(self) -> None:
+        mandatory_params = (
+            "scale_up_domain",
+            "scale_out_gbps_per_accel",
+            "oversubscription",
+            "checkpoint_gbps_per_accel",
+            "workload_requirements",
+        )
+        for fn in (
+            hotswap_controller._validate_coherent_fabric,
+            size_hotswap_pool,
+            HotSwapStateMachine.execute_cutover,
+        ):
+            sig = inspect.signature(fn)
+            for param_name in mandatory_params:
+                self.assertIn(param_name, sig.parameters, f"{fn.__name__} missing {param_name}")
+                self.assertIs(
+                    sig.parameters[param_name].default,
+                    inspect.Parameter.empty,
+                    f"{fn.__name__}.{param_name} must have no default",
+                )
+
+        # Calling without workload_requirements must raise TypeError
+        with self.assertRaises(TypeError):
+            size_hotswap_pool(  # type: ignore[call-arg]
+                coherent_nodes=16,
+                gpus_per_node=8,
+                target_availability_nines=4.0,
+                failure_domains=4,
+                single_coherent_fabric=True,
+                scale_up_domain=8,
+                scale_out_gbps_per_accel=400.0,
+                oversubscription=1.0,
+                checkpoint_gbps_per_accel=2.0,
+                raw_price_per_gpu_hr=3.0,
+            )
+
+    def test_empty_and_none_requirements_refused_with_reason_code(self) -> None:
+        sm = HotSwapStateMachine(cluster_id="cluster-empty-reqs")
+        for empty_reqs in (None, {}):
+            with self.subTest(requirements=empty_reqs):
+                with self.assertRaises(FabricQualificationError) as pool_ctx:
+                    size_hotswap_pool(
+                        coherent_nodes=16,
+                        gpus_per_node=8,
+                        target_availability_nines=4.0,
+                        failure_domains=4,
+                        single_coherent_fabric=True,
+                        **QUALIFIED_NDR_FABRIC,
+                        workload_requirements=empty_reqs,
+                        raw_price_per_gpu_hr=3.20,
+                    )
+                self.assertEqual(pool_ctx.exception.reason_code, "empty_requirements")
+                self.assertIn("empty_requirements", str(pool_ctx.exception))
+
+                with self.assertRaises(FabricQualificationError) as cut_ctx:
+                    sm.execute_cutover(
+                        faulty_node_id="n1",
+                        spare_node_id="s1",
+                        single_coherent_fabric=True,
+                        **QUALIFIED_NDR_FABRIC,
+                        workload_requirements=empty_reqs,
+                        spare_fabric_healthy=True,
+                        spare_rail_link_gbps=400.0,
+                        checkpoint_drain_ok=True,
+                        post_cutover_goodput_ratio=0.92,
+                    )
+                self.assertEqual(cut_ctx.exception.reason_code, "empty_requirements")
+                self.assertIn("empty_requirements", str(cut_ctx.exception))
+
+    def test_raw_values_and_checkpoint_null_refused_without_coercion(self) -> None:
+        sm = HotSwapStateMachine(cluster_id="cluster-raw-check")
+        reqs_zero_ckpt = {
+            "min_scale_up_domain": 1,
+            "min_scale_out_gbps_per_accel": 0.0,
+            "min_checkpoint_gbps_per_accel": 0.0,
+        }
+
+        # checkpoint_gbps_per_accel=None refused for every workload, even min_checkpoint=0.0
+        with self.assertRaises(FabricQualificationError) as pool_null:
+            size_hotswap_pool(
+                coherent_nodes=16,
+                gpus_per_node=8,
+                target_availability_nines=4.0,
+                failure_domains=4,
+                single_coherent_fabric=True,
+                scale_up_domain=8,
+                scale_out_gbps_per_accel=400.0,
+                oversubscription=1.0,
+                checkpoint_gbps_per_accel=None,
+                workload_requirements=reqs_zero_ckpt,
+                raw_price_per_gpu_hr=3.0,
+            )
+        self.assertEqual(pool_null.exception.reason_code, "checkpoint_null")
+
+        with self.assertRaises(FabricQualificationError) as cut_null:
+            sm.execute_cutover(
+                faulty_node_id="n1",
+                spare_node_id="s1",
+                single_coherent_fabric=True,
+                scale_up_domain=8,
+                scale_out_gbps_per_accel=400.0,
+                oversubscription=1.0,
+                checkpoint_gbps_per_accel=None,
+                workload_requirements=reqs_zero_ckpt,
+                spare_fabric_healthy=True,
+                spare_rail_link_gbps=400.0,
+                checkpoint_drain_ok=True,
+                post_cutover_goodput_ratio=0.92,
+            )
+        self.assertEqual(cut_null.exception.reason_code, "checkpoint_null")
+
+        # Raw non-int domain (bool, float, huge int) must NOT be coerced by int()
+        for bad_domain in (True, 8.0, 10**400):
+            with self.subTest(bad_domain=bad_domain):
+                with self.assertRaises(FabricQualificationError) as ctx:
+                    size_hotswap_pool(
+                        coherent_nodes=16,
+                        gpus_per_node=8,
+                        target_availability_nines=4.0,
+                        failure_domains=4,
+                        single_coherent_fabric=True,
+                        scale_up_domain=bad_domain,  # type: ignore[arg-type]
+                        scale_out_gbps_per_accel=400.0,
+                        oversubscription=1.0,
+                        checkpoint_gbps_per_accel=2.0,
+                        workload_requirements=reqs_zero_ckpt,
+                        raw_price_per_gpu_hr=3.0,
+                    )
+                self.assertEqual(ctx.exception.reason_code, "fabric_invalid")
+
+
+class TestStep2Regression(unittest.TestCase):
+    """Step 2 regression: must FAIL at 6db971c and PASS under Contract v1."""
+
+    def test_step2_scale_out_refusal_in_size_hotswap_pool_and_execute_cutover(self) -> None:
+        """Fabric (oversub=8.0, scale_out=25, checkpoint=1.0, domain=8) with (1, 100, 0.0) -> scale_out."""
+        reqs = {
+            "min_scale_up_domain": 1,
+            "min_scale_out_gbps_per_accel": 100,
+            "min_checkpoint_gbps_per_accel": 0.0,
+        }
+
+        with self.assertRaises(FabricQualificationError) as pool_ctx:
+            size_hotswap_pool(
+                coherent_nodes=32,
+                gpus_per_node=8,
+                target_availability_nines=4.0,
+                failure_domains=4,
+                single_coherent_fabric=True,
+                scale_up_domain=8,
+                scale_out_gbps_per_accel=25,
+                oversubscription=8.0,
+                checkpoint_gbps_per_accel=1.0,
+                workload_requirements=reqs,
+                raw_price_per_gpu_hr=3.20,
+            )
+        self.assertEqual(pool_ctx.exception.reason_code, "scale_out")
+        self.assertIn("scale_out", str(pool_ctx.exception))
+
+        sm = HotSwapStateMachine(cluster_id="cluster-step2")
+        with self.assertRaises(FabricQualificationError) as cut_ctx:
+            sm.execute_cutover(
+                faulty_node_id="gpu-node-01",
+                spare_node_id="spare-node-01",
+                single_coherent_fabric=True,
+                scale_up_domain=8,
+                scale_out_gbps_per_accel=25,
+                oversubscription=8.0,
+                checkpoint_gbps_per_accel=1.0,
+                workload_requirements=reqs,
+                spare_fabric_healthy=True,
+                spare_rail_link_gbps=25.0,
+                checkpoint_drain_ok=True,
+                post_cutover_goodput_ratio=0.92,
+            )
+        self.assertEqual(cut_ctx.exception.reason_code, "scale_out")
+        self.assertIn("scale_out", str(cut_ctx.exception))
+
+
+class TestFabricQualificationCallSites(unittest.TestCase):
+    """Both call sites of _validate_coherent_fabric and all qualification functions call check_workload_requirements."""
+
+    AUDITED_VALIDATE_CALLERS = frozenset(
+        {
+            "size_hotswap_pool",
+            "HotSwapStateMachine.execute_cutover",
+        }
+    )
+
+    def test_both_call_sites_and_validator_invoke_check_workload_requirements(self) -> None:
+        sm = HotSwapStateMachine(cluster_id="cluster-spy")
+
+        invocations = {
+            "_validate_coherent_fabric": lambda: hotswap_controller._validate_coherent_fabric(
+                single_coherent_fabric=True,
+                **QUALIFIED_NDR_FABRIC,
+                workload_requirements=TEST_RESERVE_REQUIREMENTS,
+            ),
+            "size_hotswap_pool": lambda: size_hotswap_pool(
+                coherent_nodes=16,
+                gpus_per_node=8,
+                target_availability_nines=4.0,
+                failure_domains=4,
+                single_coherent_fabric=True,
+                **QUALIFIED_NDR_FABRIC,
+                workload_requirements=TEST_RESERVE_REQUIREMENTS,
+                raw_price_per_gpu_hr=3.20,
+            ),
+            "HotSwapStateMachine.execute_cutover": lambda: sm.execute_cutover(
+                faulty_node_id="gpu-node-01",
+                spare_node_id="spare-node-01",
+                single_coherent_fabric=True,
+                **QUALIFIED_NDR_FABRIC,
+                workload_requirements=TEST_RESERVE_REQUIREMENTS,
+                spare_fabric_healthy=True,
+                spare_rail_link_gbps=400.0,
+                checkpoint_drain_ok=True,
+                post_cutover_goodput_ratio=0.93,
+            ),
+        }
+
+        for name, fn in invocations.items():
+            with self.subTest(call_site=name):
+                with mock.patch.object(
+                    hotswap_controller,
+                    "check_workload_requirements",
+                    wraps=check_workload_requirements,
+                ) as spy:
+                    fn()
+                    self.assertGreaterEqual(
+                        spy.call_count,
+                        1,
+                        f"{name} did not invoke check_workload_requirements",
+                    )
+
+    def test_ast_inventory_of_validate_coherent_fabric_and_contract_callers(self) -> None:
+        validate_callers: set[str] = set()
+        direct_contract_callers: set[str] = set()
+
+        for py_path in sorted(_RESERVE_DIR.glob("*.py")):
+            if py_path.name.startswith("test_") or py_path.name in {
+                "__init__.py",
+                "fabric_contract.py",
+            }:
+                continue
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+
+            class _Visitor(ast.NodeVisitor):
+                def __init__(self) -> None:
+                    self.class_stack: list[str] = []
+
+                def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                    self.class_stack.append(node.name)
+                    self.generic_visit(node)
+                    self.class_stack.pop()
+
+                def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                    qualname = (
+                        f"{self.class_stack[-1]}.{node.name}" if self.class_stack else node.name
+                    )
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                            if sub.func.id == "_validate_coherent_fabric":
+                                validate_callers.add(qualname)
+                            if sub.func.id == "check_workload_requirements":
+                                direct_contract_callers.add(qualname)
+
+            _Visitor().visit(tree)
+
+        self.assertEqual(direct_contract_callers, {"_validate_coherent_fabric"})
+        self.assertEqual(validate_callers, self.AUDITED_VALIDATE_CALLERS)
 
 
 class TestDimaggiReserve(unittest.TestCase):
@@ -28,7 +387,8 @@ class TestDimaggiReserve(unittest.TestCase):
             faulty_node_id="gpu-node-07",
             spare_node_id="spare-node-01",
             single_coherent_fabric=True,
-            scale_out_fabric="infiniband_ndr",
+            **QUALIFIED_NDR_FABRIC,
+            workload_requirements=TEST_RESERVE_REQUIREMENTS,
             spare_fabric_healthy=True,
             spare_rail_link_gbps=400.0,
             checkpoint_drain_ok=True,
@@ -64,9 +424,10 @@ class TestDimaggiReserve(unittest.TestCase):
             faulty_node_id="gpu-node-03",
             spare_node_id="spare-node-02",
             single_coherent_fabric=True,
-            scale_out_fabric="infiniband_ndr",
+            **QUALIFIED_NDR_FABRIC,
+            workload_requirements=TEST_RESERVE_REQUIREMENTS,
             spare_fabric_healthy=False,
-            spare_rail_link_gbps=200.0,  # Below 400 Gbps NDR requirement
+            spare_rail_link_gbps=200.0,  # Below 400 Gbps cluster scale-out rail requirement
             checkpoint_drain_ok=True,
             post_cutover_goodput_ratio=0.94,
             min_goodput_threshold=0.85,
@@ -89,7 +450,8 @@ class TestDimaggiReserve(unittest.TestCase):
             faulty_node_id="gpu-node-11",
             spare_node_id="spare-node-04",
             single_coherent_fabric=True,
-            scale_out_fabric="roce_v2_dcqcn",
+            **QUALIFIED_NDR_FABRIC,
+            workload_requirements=TEST_RESERVE_REQUIREMENTS,
             spare_fabric_healthy=True,
             spare_rail_link_gbps=400.0,
             checkpoint_drain_ok=True,
@@ -117,55 +479,96 @@ class TestDimaggiReserve(unittest.TestCase):
 
     def test_refuses_multisite_and_unqualified_fabrics(self) -> None:
         # Multi-site refusal in sizing
-        with self.assertRaises(ValueError):
+        with self.assertRaises(FabricQualificationError) as ms_pool:
             size_hotswap_pool(
                 coherent_nodes=32,
                 gpus_per_node=8,
                 target_availability_nines=4.0,
                 failure_domains=4,
                 single_coherent_fabric=False,
-                scale_out_fabric="infiniband_ndr",
+                **QUALIFIED_NDR_FABRIC,
+                workload_requirements=TEST_RESERVE_REQUIREMENTS,
                 raw_price_per_gpu_hr=3.20,
             )
+        self.assertEqual(ms_pool.exception.reason_code, "multi_site_fabric")
 
-        # Unqualified fabrics refusal in sizing
-        for bad_fabric in ("ethernet_tcp_only", "none", "", "wan_vpn"):
-            with self.subTest(fabric=bad_fabric):
-                with self.assertRaises(ValueError):
+        # Unqualified fabrics (domain too small, checkpoint too low, oversubscription exceeded)
+        bad_fabrics = [
+            (
+                {
+                    "scale_up_domain": 4,
+                    "scale_out_gbps_per_accel": 400.0,
+                    "oversubscription": 1.0,
+                    "checkpoint_gbps_per_accel": 2.0,
+                },
+                "scale_up_domain",
+            ),
+            (
+                {
+                    "scale_up_domain": 8,
+                    "scale_out_gbps_per_accel": 400.0,
+                    "oversubscription": 1.0,
+                    "checkpoint_gbps_per_accel": 0.4,
+                },
+                "checkpoint",
+            ),
+            (
+                {
+                    "scale_up_domain": 8,
+                    "scale_out_gbps_per_accel": 400.0,
+                    "oversubscription": 3.0,
+                    "checkpoint_gbps_per_accel": 2.0,
+                },
+                "oversubscription_limit",
+            ),
+        ]
+        for bad_fabric, expected_reason in bad_fabrics:
+            with self.subTest(expected_reason=expected_reason):
+                with self.assertRaises(FabricQualificationError) as ctx:
                     size_hotswap_pool(
                         coherent_nodes=32,
                         gpus_per_node=8,
                         target_availability_nines=3.5,
                         failure_domains=4,
                         single_coherent_fabric=True,
-                        scale_out_fabric=bad_fabric,
+                        **bad_fabric,
+                        workload_requirements=TEST_RESERVE_REQUIREMENTS,
                         raw_price_per_gpu_hr=3.20,
                     )
+                self.assertEqual(ctx.exception.reason_code, expected_reason)
 
         # Multi-site / unqualified fabric refusal in state machine
         sm = HotSwapStateMachine()
-        with self.assertRaises(ValueError):
+        with self.assertRaises(FabricQualificationError) as ms_cut:
             sm.execute_cutover(
                 faulty_node_id="n1",
                 spare_node_id="s1",
                 single_coherent_fabric=False,
-                scale_out_fabric="infiniband_ndr",
+                **QUALIFIED_NDR_FABRIC,
+                workload_requirements=TEST_RESERVE_REQUIREMENTS,
                 spare_fabric_healthy=True,
                 spare_rail_link_gbps=400.0,
                 checkpoint_drain_ok=True,
                 post_cutover_goodput_ratio=0.92,
             )
-        with self.assertRaises(ValueError):
+        self.assertEqual(ms_cut.exception.reason_code, "multi_site_fabric")
+
+        with self.assertRaises(FabricQualificationError) as unq_cut:
             sm.execute_cutover(
                 faulty_node_id="n1",
                 spare_node_id="s1",
                 single_coherent_fabric=True,
-                scale_out_fabric="ethernet_tcp_only",
+                scale_up_domain=8,
+                scale_out_gbps_per_accel=10.0,
+                oversubscription=1.0,
+                checkpoint_gbps_per_accel=2.0,
+                workload_requirements=TEST_RESERVE_REQUIREMENTS,
                 spare_fabric_healthy=True,
                 spare_rail_link_gbps=400.0,
                 checkpoint_drain_ok=True,
                 post_cutover_goodput_ratio=0.92,
             )
+        self.assertEqual(unq_cut.exception.reason_code, "scale_out")
 
     def test_refuses_non_finite_and_negative_inputs(self) -> None:
         for bad_val in (math.nan, math.inf, -math.inf, -1.0, 0.0):
@@ -177,7 +580,8 @@ class TestDimaggiReserve(unittest.TestCase):
                         target_availability_nines=3.5,
                         failure_domains=4,
                         single_coherent_fabric=True,
-                        scale_out_fabric="infiniband_ndr",
+                        **QUALIFIED_NDR_FABRIC,
+                        workload_requirements=TEST_RESERVE_REQUIREMENTS,
                         raw_price_per_gpu_hr=bad_val,
                     )
 
@@ -190,9 +594,28 @@ class TestDimaggiReserve(unittest.TestCase):
                         target_availability_nines=bad_nines,
                         failure_domains=4,
                         single_coherent_fabric=True,
-                        scale_out_fabric="infiniband_ndr",
+                        **QUALIFIED_NDR_FABRIC,
+                        workload_requirements=TEST_RESERVE_REQUIREMENTS,
                         raw_price_per_gpu_hr=2.50,
                     )
+
+        for bad_oversub in (math.nan, math.inf, 0.5, 0.0):
+            with self.subTest(oversubscription=bad_oversub):
+                with self.assertRaises(FabricQualificationError) as ctx:
+                    size_hotswap_pool(
+                        coherent_nodes=16,
+                        gpus_per_node=8,
+                        target_availability_nines=3.5,
+                        failure_domains=4,
+                        single_coherent_fabric=True,
+                        scale_up_domain=8,
+                        scale_out_gbps_per_accel=400.0,
+                        oversubscription=bad_oversub,
+                        checkpoint_gbps_per_accel=2.0,
+                        workload_requirements=TEST_RESERVE_REQUIREMENTS,
+                        raw_price_per_gpu_hr=2.50,
+                    )
+                self.assertEqual(ctx.exception.reason_code, "fabric_invalid")
 
         sm = HotSwapStateMachine()
         with self.assertRaises(ValueError):
@@ -200,7 +623,8 @@ class TestDimaggiReserve(unittest.TestCase):
                 faulty_node_id="n1",
                 spare_node_id="s1",
                 single_coherent_fabric=True,
-                scale_out_fabric="infiniband_ndr",
+                **QUALIFIED_NDR_FABRIC,
+                workload_requirements=TEST_RESERVE_REQUIREMENTS,
                 spare_fabric_healthy=True,
                 spare_rail_link_gbps=math.nan,
                 checkpoint_drain_ok=True,
@@ -216,7 +640,8 @@ class TestDimaggiReserve(unittest.TestCase):
                 target_availability_nines=4.0,
                 failure_domains=1,
                 single_coherent_fabric=True,
-                scale_out_fabric="infiniband_ndr",
+                **QUALIFIED_NDR_FABRIC,
+                workload_requirements=TEST_RESERVE_REQUIREMENTS,
                 raw_price_per_gpu_hr=3.50,
             )
 
@@ -226,11 +651,13 @@ class TestDimaggiReserve(unittest.TestCase):
             target_availability_nines=4.0,
             failure_domains=4,
             single_coherent_fabric=True,
-            scale_out_fabric="infiniband_ndr",
+            **QUALIFIED_NDR_FABRIC,
+            workload_requirements=TEST_RESERVE_REQUIREMENTS,
             raw_price_per_gpu_hr=3.50,
         )
 
         self.assertEqual(plan["qualification_status"], "SIMULATED")
+        self.assertEqual(plan["contract_version"], 1)
         self.assertEqual(plan["ettr_projection"]["qualification"], "SIMULATED")
         self.assertGreater(plan["ettr_projection"]["projected_ettr_reduction_pct"], 80.0)
         self.assertTrue(plan["domain_spread_compliant"])
@@ -241,9 +668,7 @@ class TestDimaggiReserve(unittest.TestCase):
 
         # Verify exact reserve overhead math ($/useful GPU-hr)
         expected_without = 3.50 / 0.94
-        expected_with = (
-            (64 + plan["spare_nodes"]) * 8 * 3.50
-        ) / (64 * 8 * 0.94)
+        expected_with = ((64 + plan["spare_nodes"]) * 8 * 3.50) / (64 * 8 * 0.94)
         self.assertAlmostEqual(
             plan["reserve_overhead_per_useful_gpu_hr"],
             expected_with - expected_without,
@@ -256,7 +681,8 @@ class TestDimaggiReserve(unittest.TestCase):
             faulty_node_id="gpu-node-01",
             spare_node_id="spare-node-09",
             single_coherent_fabric=True,
-            scale_out_fabric="infiniband_xdr",
+            **QUALIFIED_XDR_FABRIC,
+            workload_requirements=TEST_RESERVE_REQUIREMENTS,
             spare_fabric_healthy=True,
             spare_rail_link_gbps=800.0,
             checkpoint_drain_ok=True,
