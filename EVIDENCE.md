@@ -37,7 +37,7 @@ them. The prior CI only ran the generator successfully and did not reject stale
 committed tables or hand-maintained prose.
 
 The 12 October 2026 review found the original public dollar arithmetic reproducible,
-but re-confirmed the elastic repair-credit defect already corrected by Dmitry in
+but re-confirmed the elastic repair-credit defect already corrected by the dimaggi-cto agent in
 `077eb6f`. This branch reuses only that interval-credit fix and its arithmetic
 witness; it does not accept or combine the unrelated pending event-order work.
 See the study's economics section for prior and corrected snapshot values.

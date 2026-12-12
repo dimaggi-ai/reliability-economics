@@ -41,7 +41,7 @@ def test_dollars_layer():
 
 
 def test_elastic_credits_interval_before_retiring_repairs():
-    # Reuses the accounting witness from Dmitry's 077eb6f correction.
+    # Reuses the accounting witness from the dimaggi-cto agent's 077eb6f correction.
     c = Config(nodes=8, horizon_h=10, legal_shape_nodes=1, repair_h=2,
                requal_h=0, reshard_h=0, ckpt_overlap_interval_h=1,
                ckpt_overlap_write_h=0)
