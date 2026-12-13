@@ -27,6 +27,7 @@ import hashlib
 import json
 import math
 import sys
+from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 try:
@@ -36,6 +37,46 @@ except ImportError:  # pragma: no cover - direct script execution
 
 FABRIC_ASSUMPTIONS_DATE = "2026-12-12"
 GENESIS_HASH = "0" * 64
+
+# Only these names are eligible. The original simulated reference metadata
+# (2026-12-08) is retained for callers, never used to size or qualify a pool.
+QUALIFYING_SCALE_OUT_FABRICS: Mapping[str, Mapping[str, Any]] = MappingProxyType({
+    "infiniband_ndr": {
+        "bw_gbps_per_gpu": 400.0,
+        "oversubscription": "1:1",
+        "congestion_control": "adaptive_routing_cc",
+        "scale_up_domain": "nvlink_nvswitch",
+        "baseline_goodput_ratio": 0.94,
+    },
+    "infiniband_xdr": {
+        "bw_gbps_per_gpu": 800.0,
+        "oversubscription": "1:1",
+        "congestion_control": "adaptive_routing_cc",
+        "scale_up_domain": "nvlink_nvswitch",
+        "baseline_goodput_ratio": 0.96,
+    },
+    "roce_v2_dcqcn": {
+        "bw_gbps_per_gpu": 400.0,
+        "oversubscription": "1:1",
+        "congestion_control": "dcqcn_ecn_pfc",
+        "scale_up_domain": "nvlink_nvswitch",
+        "baseline_goodput_ratio": 0.90,
+    },
+    "ultra_ethernet": {
+        "bw_gbps_per_gpu": 400.0,
+        "oversubscription": "1:1",
+        "congestion_control": "uec_packet_spray",
+        "scale_up_domain": "ualink",
+        "baseline_goodput_ratio": 0.93,
+    },
+    "tpu_ici_ocs": {
+        "bw_gbps_per_gpu": 400.0,
+        "oversubscription": "1:1",
+        "congestion_control": "optical_circuit_switch",
+        "scale_up_domain": "tpu_ici_slice",
+        "baseline_goodput_ratio": 0.95,
+    },
+})
 
 # Dated reliability & ETTR model assumptions (2026-12-12, SIMULATED).
 SIMULATED_NODE_FAILURE_PROB = 0.015
@@ -49,9 +90,8 @@ MAX_SIZING_COUNT = 1_000_000
 class FabricQualificationError(ValueError):
     """Raised when coherent-fabric qualification fails under Contract v1.
 
-    Subclasses ``ValueError`` and carries the exact machine-readable
-    ``reason_code`` returned by ``check_workload_requirements`` (or
-    ``"multi_site_fabric"`` when ``single_coherent_fabric`` is not ``True``).
+    Preserves the workload check's exact ``reason_code``. Reserve also
+    reports ``multi_site_fabric`` and ``unqualified_scale_out_fabric``.
     """
 
     def __init__(self, reason_code: str, message: str | None = None) -> None:
@@ -100,6 +140,7 @@ def _validate_finite_float(
 def _validate_coherent_fabric(
     *,
     single_coherent_fabric: Any,
+    scale_out_fabric: str,
     scale_up_domain: Any,
     scale_out_gbps_per_accel: Any,
     oversubscription: Any,
@@ -109,8 +150,8 @@ def _validate_coherent_fabric(
     """Validate explicit raw fabric parameters via Contract v1 check_workload_requirements.
 
     No defaults and no ``int()``/``float()`` coercion are applied before
-    ``check_workload_requirements``. Raises ``FabricQualificationError`` with
-    the exact Contract v1 ``reason_code`` on any refusal.
+    ``check_workload_requirements``. Contract v1 refusals come before the
+    separate single-site and fabric name checks.
     """
     raw_fabric: dict[str, Any] = {
         "scale_up_domain": scale_up_domain,
@@ -131,9 +172,17 @@ def _validate_coherent_fabric(
             "Refused: single_coherent_fabric must be True (reason_code=multi_site_fabric); "
             "multi-site or disconnected inventory is not a coherent cluster.",
         )
+    normalized = str.strip(scale_out_fabric).lower() if isinstance(scale_out_fabric, str) else ""
+    if normalized not in QUALIFYING_SCALE_OUT_FABRICS:
+        raise FabricQualificationError(
+            "unqualified_scale_out_fabric",
+            "Refused: scale_out_fabric must name a qualifying fabric "
+            "(reason_code=unqualified_scale_out_fabric)",
+        )
     effective_scale_out = float(scale_out_gbps_per_accel) / float(oversubscription)
     return {
         "single_coherent_fabric": True,
+        "scale_out_fabric": normalized,
         "scale_up_domain": scale_up_domain,
         "scale_out_gbps_per_accel": scale_out_gbps_per_accel,
         "oversubscription": oversubscription,
@@ -219,6 +268,7 @@ def size_hotswap_pool(
     target_availability_nines: float,
     failure_domains: int,
     single_coherent_fabric: bool,
+    scale_out_fabric: str,
     scale_up_domain: int,
     scale_out_gbps_per_accel: float | int,
     oversubscription: float | int,
@@ -230,8 +280,8 @@ def size_hotswap_pool(
 ) -> dict[str, Any]:
     """Size an N+K hot-spare pool across distinct failure domains.
 
-    Requires the four explicit raw fabric inputs (``scale_up_domain``,
-    ``scale_out_gbps_per_accel``, ``oversubscription``,
+    Requires a qualifying ``scale_out_fabric`` name and four raw inputs
+    (``scale_up_domain``, ``scale_out_gbps_per_accel``, ``oversubscription``,
     ``checkpoint_gbps_per_accel``) and mandatory ``workload_requirements``
     (no defaults), verified through ``_validate_coherent_fabric`` ->
     ``check_workload_requirements`` (Contract v1).
@@ -249,6 +299,7 @@ def size_hotswap_pool(
     domains = _validate_positive_int(failure_domains, "failure_domains", minimum=2)
     fabric_summary = _validate_coherent_fabric(
         single_coherent_fabric=single_coherent_fabric,
+        scale_out_fabric=scale_out_fabric,
         scale_up_domain=scale_up_domain,
         scale_out_gbps_per_accel=scale_out_gbps_per_accel,
         oversubscription=oversubscription,
@@ -499,6 +550,7 @@ class HotSwapStateMachine:
         faulty_node_id: str,
         spare_node_id: str,
         single_coherent_fabric: bool,
+        scale_out_fabric: str,
         scale_up_domain: int,
         scale_out_gbps_per_accel: float | int,
         oversubscription: float | int,
@@ -512,7 +564,8 @@ class HotSwapStateMachine:
     ) -> HotSwapResult:
         """Execute a deterministic fail-closed hot-swap cutover.
 
-        Requires explicit raw fabric parameters (``scale_up_domain``,
+        Requires a qualifying ``scale_out_fabric`` name and four raw inputs
+        (``scale_up_domain``,
         ``scale_out_gbps_per_accel``, ``oversubscription``,
         ``checkpoint_gbps_per_accel``) and mandatory ``workload_requirements``
         (no defaults), verified through ``_validate_coherent_fabric`` ->
@@ -527,6 +580,7 @@ class HotSwapStateMachine:
 
         fabric_summary = _validate_coherent_fabric(
             single_coherent_fabric=single_coherent_fabric,
+            scale_out_fabric=scale_out_fabric,
             scale_up_domain=scale_up_domain,
             scale_out_gbps_per_accel=scale_out_gbps_per_accel,
             oversubscription=oversubscription,
@@ -567,6 +621,7 @@ class HotSwapStateMachine:
                 "faulty_node_id": faulty_node_id,
                 "spare_node_id": spare_node_id,
                 "contract_version": CONTRACT_VERSION,
+                "scale_out_fabric": fabric_summary["scale_out_fabric"],
                 "fabric_assumptions": fabric_summary,
                 "qualification": "SIMULATED",
             },

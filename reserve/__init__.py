@@ -3,6 +3,7 @@
 from .fabric_contract import CONTRACT_VERSION, check_workload_requirements
 from .hotswap_controller import (
     FABRIC_ASSUMPTIONS_DATE,
+    QUALIFYING_SCALE_OUT_FABRICS,
     SIMULATED_BASELINE_GOODPUT_RATIO,
     FabricQualificationError,
     HotSwapResult,
@@ -16,6 +17,7 @@ from .hotswap_controller import (
 __all__ = [
     "CONTRACT_VERSION",
     "FABRIC_ASSUMPTIONS_DATE",
+    "QUALIFYING_SCALE_OUT_FABRICS",
     "SIMULATED_BASELINE_GOODPUT_RATIO",
     "FabricQualificationError",
     "HotSwapResult",

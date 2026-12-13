@@ -51,6 +51,7 @@ TEST_RESERVE_REQUIREMENTS = {
 }
 
 QUALIFIED_NDR_FABRIC = {
+    "scale_out_fabric": "infiniband_ndr",
     "scale_up_domain": 8,
     "scale_out_gbps_per_accel": 400.0,
     "oversubscription": 1.0,
@@ -58,6 +59,7 @@ QUALIFIED_NDR_FABRIC = {
 }
 
 QUALIFIED_XDR_FABRIC = {
+    "scale_out_fabric": "infiniband_xdr",
     "scale_up_domain": 8,
     "scale_out_gbps_per_accel": 800.0,
     "oversubscription": 1.0,
@@ -88,7 +90,6 @@ class TestContractV1Conformance(unittest.TestCase):
             CONFORMANCE_SOURCE_COMMIT,
             "40940f7cf05c4790204da7628069995ea40ad269",
         )
-        self.assertFalse(hasattr(hotswap_controller, "QUALIFYING_SCALE_OUT_FABRICS"))
 
     def test_all_22_conformance_rows(self) -> None:
         payload = json.loads(CONFORMANCE_VECTORS_PATH.read_text(encoding="utf-8"))
@@ -109,6 +110,7 @@ class TestContractV1Conformance(unittest.TestCase):
 
     def test_no_defaults_on_fabric_params_or_requirements(self) -> None:
         mandatory_params = (
+            "scale_out_fabric",
             "scale_up_domain",
             "scale_out_gbps_per_accel",
             "oversubscription",
@@ -137,6 +139,7 @@ class TestContractV1Conformance(unittest.TestCase):
                 target_availability_nines=4.0,
                 failure_domains=4,
                 single_coherent_fabric=True,
+                scale_out_fabric="infiniband_ndr",
                 scale_up_domain=8,
                 scale_out_gbps_per_accel=400.0,
                 oversubscription=1.0,
@@ -193,6 +196,7 @@ class TestContractV1Conformance(unittest.TestCase):
                 target_availability_nines=4.0,
                 failure_domains=4,
                 single_coherent_fabric=True,
+                scale_out_fabric="infiniband_ndr",
                 scale_up_domain=8,
                 scale_out_gbps_per_accel=400.0,
                 oversubscription=1.0,
@@ -207,6 +211,7 @@ class TestContractV1Conformance(unittest.TestCase):
                 faulty_node_id="n1",
                 spare_node_id="s1",
                 single_coherent_fabric=True,
+                scale_out_fabric="infiniband_ndr",
                 scale_up_domain=8,
                 scale_out_gbps_per_accel=400.0,
                 oversubscription=1.0,
@@ -229,6 +234,7 @@ class TestContractV1Conformance(unittest.TestCase):
                         target_availability_nines=4.0,
                         failure_domains=4,
                         single_coherent_fabric=True,
+                        scale_out_fabric="infiniband_ndr",
                         scale_up_domain=bad_domain,  # type: ignore[arg-type]
                         scale_out_gbps_per_accel=400.0,
                         oversubscription=1.0,
@@ -237,6 +243,84 @@ class TestContractV1Conformance(unittest.TestCase):
                         raw_price_per_gpu_hr=3.0,
                     )
                 self.assertEqual(ctx.exception.reason_code, "fabric_invalid")
+
+
+class TestFabricNames(unittest.TestCase):
+    NAMES = {"infiniband_ndr", "infiniband_xdr", "roce_v2_dcqcn", "ultra_ethernet", "tpu_ici_ocs"}
+
+    def setUp(self):
+        self.machine = HotSwapStateMachine()
+        self.inputs = dict(
+            QUALIFIED_NDR_FABRIC, single_coherent_fabric=True,
+            workload_requirements=TEST_RESERVE_REQUIREMENTS,
+        )
+
+    def size(self, **kwargs):
+        return size_hotswap_pool(
+            coherent_nodes=8, gpus_per_node=8, target_availability_nines=3.5,
+            failure_domains=4, raw_price_per_gpu_hr=3.20, **kwargs,
+        )
+
+    def cutover(self, **kwargs):
+        return self.machine.execute_cutover(
+            faulty_node_id="n1", spare_node_id="s1", spare_fabric_healthy=True,
+            spare_rail_link_gbps=400, checkpoint_drain_ok=True,
+            post_cutover_goodput_ratio=0.93, **kwargs,
+        )
+
+    def test_names_normalize_and_never_supply_numeric_values(self):
+        names = hotswap_controller.QUALIFYING_SCALE_OUT_FABRICS
+        self.assertEqual(set(names), self.NAMES)
+        if __package__:
+            from reserve import QUALIFYING_SCALE_OUT_FABRICS
+            self.assertIs(QUALIFYING_SCALE_OUT_FABRICS, names)
+
+        for name in sorted(self.NAMES):
+            with self.subTest(name=name):
+                # The explicit 300 / 2 qualifies. Even XDR must use 300 for rail verification.
+                inputs = dict(self.inputs, scale_out_fabric="  " + name.upper() + " ",
+                              scale_out_gbps_per_accel=300, oversubscription=2)
+                result = self.size(**inputs)
+                run = self.cutover(**inputs)
+                self.assertTrue(run.succeeded and verify_receipt_chain(run.receipts))
+                detect = json.loads(run.receipts[0].details_json)
+                self.assertEqual(detect["scale_out_fabric"], name)
+                for values in (result["fabric_assumptions"], detect["fabric_assumptions"]):
+                    self.assertEqual(values["scale_out_fabric"], name)
+                    self.assertEqual(values["effective_scale_out_gbps_per_accel"], 150)
+                    self.assertEqual(values["oversubscription"], 2)
+                    self.assertEqual(values["scale_out_gbps_per_accel"], 300)
+                self.assertEqual(json.loads(run.receipts[1].details_json)["required_bw_gbps"], 300)
+
+    def test_name_required_and_refusal_preserves_receipts_then_recovers(self):
+        for fn in (self.size, self.cutover):
+            unnamed = dict(self.inputs)
+            del unnamed["scale_out_fabric"]
+            with self.assertRaisesRegex(TypeError, "scale_out_fabric"):
+                fn(**unnamed)
+            for name in (None, False, 7, [], "", "   ", "none", "ethernet_tcp_only", "unknown"):
+                with self.subTest(api=fn.__name__, name=name):
+                    with self.assertRaises(FabricQualificationError) as ctx:
+                        fn(**unnamed, scale_out_fabric=name)
+                    self.assertEqual(ctx.exception.reason_code, "unqualified_scale_out_fabric")
+        self.assertEqual((self.machine.state, self.machine.receipts), (HotSwapState.IDLE, ()))
+        self.assertGreater(self.size(**self.inputs)["spare_nodes"], 0)
+        first = self.cutover(**self.inputs)
+        self.assertTrue(first.succeeded)
+        with self.assertRaises(FabricQualificationError):
+            self.cutover(**dict(self.inputs, scale_out_fabric="wrong"))
+        self.assertEqual((self.machine.state, self.machine.receipts), (first.final_state, first.receipts))
+        self.assertTrue(self.cutover(**self.inputs).succeeded)
+
+    def test_numeric_contract_takes_precedence_over_name(self):
+        for fn in (self.size, self.cutover):
+            for name in ("infiniband_xdr", "unknown"):
+                with self.subTest(api=fn.__name__, name=name):
+                    with self.assertRaises(FabricQualificationError) as ctx:
+                        fn(**dict(self.inputs, scale_out_fabric=name,
+                                  scale_out_gbps_per_accel=150, oversubscription=2))
+                    self.assertEqual(ctx.exception.reason_code, "scale_out")
+        self.assertEqual(self.machine.receipts, ())
 
 
 class TestStep2Regression(unittest.TestCase):
@@ -257,6 +341,7 @@ class TestStep2Regression(unittest.TestCase):
                 target_availability_nines=4.0,
                 failure_domains=4,
                 single_coherent_fabric=True,
+                scale_out_fabric="infiniband_ndr",
                 scale_up_domain=8,
                 scale_out_gbps_per_accel=25,
                 oversubscription=8.0,
@@ -273,6 +358,7 @@ class TestStep2Regression(unittest.TestCase):
                 faulty_node_id="gpu-node-01",
                 spare_node_id="spare-node-01",
                 single_coherent_fabric=True,
+                scale_out_fabric="infiniband_ndr",
                 scale_up_domain=8,
                 scale_out_gbps_per_accel=25,
                 oversubscription=8.0,
@@ -646,6 +732,7 @@ class TestDimaggiReserve(unittest.TestCase):
                         target_availability_nines=3.5,
                         failure_domains=4,
                         single_coherent_fabric=True,
+                        scale_out_fabric="infiniband_ndr",
                         **bad_fabric,
                         workload_requirements=TEST_RESERVE_REQUIREMENTS,
                         raw_price_per_gpu_hr=3.20,
@@ -673,6 +760,7 @@ class TestDimaggiReserve(unittest.TestCase):
                 faulty_node_id="n1",
                 spare_node_id="s1",
                 single_coherent_fabric=True,
+                scale_out_fabric="infiniband_ndr",
                 scale_up_domain=8,
                 scale_out_gbps_per_accel=10.0,
                 oversubscription=1.0,
@@ -723,6 +811,7 @@ class TestDimaggiReserve(unittest.TestCase):
                         target_availability_nines=3.5,
                         failure_domains=4,
                         single_coherent_fabric=True,
+                        scale_out_fabric="infiniband_ndr",
                         scale_up_domain=8,
                         scale_out_gbps_per_accel=400.0,
                         oversubscription=bad_oversub,

@@ -3,9 +3,27 @@
 Coherent-cluster N+K hot-swap spare pool sizing across failure domains + deterministic fail-closed hot-swap cutover state machine (`DETECT -> VERIFY_SPARE_FABRIC -> CORDON_FAULTY -> CHECKPOINT_DRAIN -> PROMOTE_SPARE -> VERIFY_GOODPUT -> COMPLETE`, with automatic `ROLLBACK`) and SHA-256 hash-chained step receipts.
 
 - **Contract version:** `1` (`reserve/fabric_contract.py` + 22 conformance vectors in `reserve/conformance/workload_requirements.json`).
-- **Explicit inputs (no defaults):** Both `size_hotswap_pool` and `HotSwapStateMachine.execute_cutover` take explicit raw `scale_up_domain`, `scale_out_gbps_per_accel`, `oversubscription`, `checkpoint_gbps_per_accel`, and mandatory `workload_requirements` (refusing `None` and `{}` with `empty_requirements`), routed through `_validate_coherent_fabric` -> `check_workload_requirements`.
+- **Explicit inputs (no defaults):** Both `size_hotswap_pool` and `HotSwapStateMachine.execute_cutover` require `single_coherent_fabric`, `scale_out_fabric`, `scale_up_domain`, `scale_out_gbps_per_accel`, `oversubscription`, `checkpoint_gbps_per_accel`, and `workload_requirements` (refusing `None` and `{}` with `empty_requirements`), routed through `_validate_coherent_fabric` -> `check_workload_requirements`.
 - **Evidence class:** `SIMULATED` (verified offline contracts & negative controls; not measured cluster failover telemetry).
 - **Run tests:** `python3 -m unittest -v reserve/test_reserve.py`
+
+## Fabric names and workload limits
+
+[S] For both sizing and simulated cutover, pass a `scale_out_fabric` name
+from [`reserve.QUALIFYING_SCALE_OUT_FABRICS`](hotswap_controller.py).
+The supported names are `infiniband_ndr`, `infiniband_xdr`, `roce_v2_dcqcn`,
+`ultra_ethernet` and `tpu_ici_ocs`. Reserve trims surrounding whitespace
+and converts the name to lowercase for the sizing assumptions and the
+`DETECT` receipt. After the workload and single-site checks, a non-string,
+blank or unknown name raises `FabricQualificationError` with reason
+`unqualified_scale_out_fabric` before any cutover transition.
+
+[S] The [name table](hotswap_controller.py) retains simulated reference
+metadata for compatibility. Only the four supplied raw values enter the
+workload check. For example, even with `infiniband_xdr`, a supplied
+150 Gbit/s per accelerator at 2:1 oversubscription gives 75 Gbit/s and
+fails a 100 Gbit/s minimum with `scale_out`. Spare rail verification uses
+the supplied line rate.
 
 ## Sizing assumptions and limits
 
