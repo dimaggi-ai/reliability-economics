@@ -695,7 +695,8 @@ class HotSwapStateMachine:
             },
         )
         if not goodput_ok:
-            observed_text = f"{post_goodput:.4f}"
+            displayed_goodput = 0.0 if post_goodput == 0 else post_goodput
+            observed_text = f"{displayed_goodput:.4f}"
             threshold_text = f"{threshold:.4f}"
             if observed_text == threshold_text:
                 # Keep distinct ratios distinguishable even one float apart.

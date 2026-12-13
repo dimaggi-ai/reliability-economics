@@ -735,11 +735,27 @@ class TestDimaggiReserve(unittest.TestCase):
             ],
         )
 
+    def _assert_cutover_outcome(self, result: hotswap_controller.HotSwapResult, *, succeeded: bool) -> None:
+        self.assertIs(result.succeeded, succeeded)
+        self.assertIs(result.rolled_back, not succeeded)
+        self.assertEqual(result.final_state, HotSwapState.COMPLETE if succeeded else HotSwapState.ROLLBACK)
+        check, final = result.receipts[-2:]
+        self.assertEqual(check.outcome, "OK" if succeeded else "FAILED")
+        self.assertEqual(final.to_state, result.final_state.value)
+        self.assertEqual(final.outcome, "OK" if succeeded else "ROLLED_BACK")
+        self.assertTrue(result.chain_valid)
+        self.assertEqual(result.chain_head_hash, final.receipt_hash)
+        self.assertTrue(verify_receipt_chain(result.receipts))
+        tampered = replace(check, details_json="{}")
+        self.assertFalse(verify_receipt_chain((*result.receipts[:-2], tampered, final)))
+
     def test_goodput_receipts_distinguish_adjacent_values_and_recover(self) -> None:
         sm = HotSwapStateMachine(cluster_id="synthetic")
         below = math.nextafter(0.85, 0.0)
         above = math.nextafter(0.85, 1.0)
         for observed, threshold, comparison in (
+            (-0.0, 0.85, "0.0000 below threshold 0.8500"),
+            (0.0, 0.85, "0.0000 below threshold 0.8500"),
             (0.71, 0.85, "0.7100 below threshold 0.8500"),
             (0.84999, 0.85, "0.84999 below threshold 0.85"),
             (below, 0.85, f"{below!r} below threshold 0.85"),
@@ -756,18 +772,21 @@ class TestDimaggiReserve(unittest.TestCase):
                     checkpoint_drain_ok=True, post_cutover_goodput_ratio=observed,
                     min_goodput_threshold=threshold,
                 )
-                self.assertTrue(verify_receipt_chain(result.receipts))
+                self._assert_cutover_outcome(result, succeeded=comparison is None)
                 self.assertEqual(result.receipts[-2].to_state, "VERIFY_GOODPUT")
-                self.assertEqual(json.loads(result.receipts[-2].details_json), {
+                details = json.loads(result.receipts[-2].details_json)
+                self.assertEqual(details, {
                     "post_cutover_goodput_ratio": observed, "min_goodput_threshold": threshold,
                 })
+                self.assertEqual(math.copysign(1, details["post_cutover_goodput_ratio"]), math.copysign(1, observed))
                 if comparison is None:
-                    self.assertEqual(result.final_state, HotSwapState.COMPLETE)
                     self.assertIsNone(result.rollback_reason)
                     continue
-                self.assertEqual(result.final_state, HotSwapState.ROLLBACK)
-                self.assertIn(comparison, result.rollback_reason)
-                self.assertEqual(json.loads(result.receipts[-1].details_json)["reason"], result.rollback_reason)
+                reason = f"Post-cutover goodput {comparison}; demoting spare 'spare'"
+                self.assertEqual(result.rollback_reason, reason)
+                self.assertEqual(json.loads(result.receipts[-1].details_json), {
+                    "reason": reason, "action": "demote_spare_restore_previous_membership",
+                })
 
     def test_failed_checkpoint_drain_aborts_promotion_then_recovers(self) -> None:
         sm = HotSwapStateMachine(cluster_id="synthetic")
@@ -779,19 +798,25 @@ class TestDimaggiReserve(unittest.TestCase):
             post_cutover_goodput_ratio=0.90,
         )
         result = sm.execute_cutover(**inputs, checkpoint_drain_ok=False)
-        self.assertTrue(verify_receipt_chain(result.receipts))
+        self._assert_cutover_outcome(result, succeeded=False)
         self.assertEqual([r.to_state for r in result.receipts], [
             "DETECT", "VERIFY_SPARE_FABRIC", "CORDON_FAULTY", "CHECKPOINT_DRAIN", "ROLLBACK",
         ])
-        self.assertEqual(result.receipts[-2].outcome, "FAILED")
+        self.assertEqual(json.loads(result.receipts[-2].details_json), {
+            "checkpoint_drain_ok": False, "faulty_node_id": "faulty",
+        })
         self.assertEqual(result.rollback_reason, "Checkpoint drain failed for faulty node 'faulty'")
         self.assertEqual(json.loads(result.receipts[-1].details_json), {
             "reason": result.rollback_reason, "action": "uncordon_faulty_abort_promotion",
         })
         retry = sm.execute_cutover(**inputs, checkpoint_drain_ok=True)
-        self.assertEqual(retry.final_state, HotSwapState.COMPLETE)
+        self._assert_cutover_outcome(retry, succeeded=True)
+        self.assertEqual(retry.receipts[3].to_state, "CHECKPOINT_DRAIN")
+        self.assertEqual(retry.receipts[3].outcome, "OK")
+        self.assertEqual(json.loads(retry.receipts[3].details_json), {
+            "checkpoint_drain_ok": True, "faulty_node_id": "faulty",
+        })
         self.assertIsNone(retry.rollback_reason)
-        self.assertTrue(verify_receipt_chain(retry.receipts))
 
     def test_refuses_multisite_and_unqualified_fabrics(self) -> None:
         # Multi-site refusal in sizing
