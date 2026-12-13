@@ -25,6 +25,7 @@ from enum import Enum
 import hashlib
 import json
 import math
+import sys
 from typing import Any, Mapping, Sequence
 
 try:
@@ -40,6 +41,8 @@ SIMULATED_NODE_FAILURE_PROB = 0.015
 SIMULATED_COLD_ETTR_MINUTES = 45.0
 SIMULATED_HOTSWAP_ETTR_MINUTES = 3.5
 SIMULATED_BASELINE_GOODPUT_RATIO = 0.94
+# Bound solver work and the explicit domain placement map for this offline model.
+MAX_SIZING_COUNT = 1_000_000
 
 
 class FabricQualificationError(ValueError):
@@ -59,8 +62,8 @@ class FabricQualificationError(ValueError):
 def _validate_positive_int(value: Any, name: str, minimum: int = 1) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer, got {type(value).__name__}")
-    if value < minimum:
-        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    if value < minimum or value > MAX_SIZING_COUNT:
+        raise ValueError(f"{name} must be between {minimum} and {MAX_SIZING_COUNT}")
     return value
 
 
@@ -74,7 +77,10 @@ def _validate_finite_float(
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be numeric, got {type(value).__name__}")
-    fval = float(value)
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be representable as a finite number") from exc
     if not math.isfinite(fval):
         raise ValueError(f"{name} must be finite (no NaN/Inf), got {value!r}")
     if allow_zero:
@@ -137,11 +143,55 @@ def _validate_coherent_fabric(
 
 
 def _binomial_cdf(n: int, k: int, p: float) -> float:
-    """Exact P(X <= k) for X ~ Binomial(n, p) using math.comb."""
-    total = 0.0
-    for i in range(0, min(k, n) + 1):
-        total += math.comb(n, i) * (p**i) * ((1.0 - p) ** (n - i))
-    return min(1.0, max(0.0, total))
+    """P(X <= k) for X ~ Binomial(n, p), normalized around its mode.
+
+    Relative probabilities start at one and decrease toward each tail. This
+    avoids huge binomial coefficients as well as underflow at zero failures.
+    """
+    if k < 0:
+        return 0.0
+    if k >= n or p == 0.0:
+        return 1.0
+    if p == 1.0:
+        return 0.0
+    q = 1.0 - p
+    mode = min(n, math.floor((n + 1) * p))
+    below, above = [], []
+    (below if mode <= k else above).append(1.0)
+    weight = 1.0
+    for i in range(mode, 0, -1):
+        weight *= (i * q) / ((n - i + 1) * p)
+        if weight < sys.float_info.min:
+            break
+        (below if i - 1 <= k else above).append(weight)
+    weight = 1.0
+    for i in range(mode, n):
+        weight *= ((n - i) * p) / ((i + 1) * q)
+        if weight < sys.float_info.min:
+            break
+        (below if i + 1 <= k else above).append(weight)
+    covered, tail = math.fsum(below), math.fsum(above)
+    return covered / (covered + tail)
+
+
+def _minimum_spares(nodes: int, minimum: int, target: float) -> tuple[int, float]:
+    """Find the first K meeting the target, allowing for failures among spares."""
+    def availability(k: int) -> float:
+        return _binomial_cdf(nodes + k, k, SIMULATED_NODE_FAILURE_PROB)
+
+    # Adding one spare adds at most one failure, so coverage is nondecreasing.
+    low, high = minimum - 1, max(nodes, 64)
+    achieved = availability(high)
+    if achieved < target:
+        raise ValueError("target availability exceeds the supported spare search range")
+    while low + 1 < high:
+        mid = (low + high) // 2
+        coverage = availability(mid)
+        if coverage >= target:
+            high, achieved = mid, coverage
+        else:
+            low = mid
+    return high, achieved
 
 
 def size_hotswap_pool(
@@ -199,16 +249,7 @@ def size_hotswap_pool(
     # Minimum K >= 1; require at least 2 spares when targeting >= 4 nines so
     # redundancy spans at least 2 distinct failure domains.
     min_spares = 2 if nines >= 4.0 else 1
-    spare_nodes = min_spares
-    achieved_availability = _binomial_cdf(
-        nodes + spare_nodes, spare_nodes, SIMULATED_NODE_FAILURE_PROB
-    )
-    max_search_spares = max(nodes, 64)
-    while achieved_availability < target_availability and spare_nodes < max_search_spares:
-        spare_nodes += 1
-        achieved_availability = _binomial_cdf(
-            nodes + spare_nodes, spare_nodes, SIMULATED_NODE_FAILURE_PROB
-        )
+    spare_nodes, achieved_availability = _minimum_spares(nodes, min_spares, target_availability)
 
     # Spread spares round-robin across distinct failure domains.
     spare_placement_by_domain: dict[str, int] = {

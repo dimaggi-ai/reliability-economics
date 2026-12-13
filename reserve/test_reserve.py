@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import replace
+from decimal import Decimal, localcontext
 import inspect
 import json
 import math
@@ -378,6 +379,67 @@ class TestFabricQualificationCallSites(unittest.TestCase):
 
         self.assertEqual(direct_contract_callers, {"_validate_coherent_fabric"})
         self.assertEqual(validate_callers, self.AUDITED_VALIDATE_CALLERS)
+
+
+class TestReserveNumericalStability(unittest.TestCase):
+    @staticmethod
+    def size(nodes, nines=4.0):
+        return size_hotswap_pool(
+            coherent_nodes=nodes, gpus_per_node=8, target_availability_nines=nines,
+            failure_domains=4, single_coherent_fabric=True, **QUALIFIED_NDR_FABRIC,
+            workload_requirements=TEST_RESERVE_REQUIREMENTS, raw_price_per_gpu_hr=3.5,
+        )
+
+    @staticmethod
+    def reference(nodes, spares):
+        """Independent high-precision recurrence starting at zero failures."""
+        with localcontext() as context:
+            context.prec = 50
+            p = Decimal("0.015")
+            q = 1 - p
+            n = nodes + spares
+            term = q**n
+            total = term
+            for i in range(spares):
+                term *= Decimal(n - i) * p / ((i + 1) * q)
+                total += term
+            return total
+
+    def test_small_cdf_and_boundary_probabilities(self):
+        cdf = hotswap_controller._binomial_cdf
+        for k, expected in enumerate((1/16, 5/16, 11/16, 15/16, 1.0)):
+            self.assertAlmostEqual(cdf(4, k, 0.5), expected, places=14)
+        self.assertEqual(cdf(8, -1, 0.5), 0.0)
+        self.assertEqual(cdf(8, 8, 0.5), 1.0)
+        self.assertEqual(cdf(8, 2, 0.0), 1.0)
+        self.assertEqual(cdf(8, 2, 1.0), 0.0)
+        self.assertEqual(self.size(1)["spare_nodes"], 2)
+        self.assertEqual(self.size(64)["spare_nodes"], 6)
+
+    def test_sizing_matches_independent_reference_at_both_sides_of_threshold(self):
+        for nodes in (1, 64, 1024, 8192, 65536, 1_000_000):
+            with self.subTest(nodes=nodes):
+                result = self.size(nodes)
+                k = result["spare_nodes"]
+                achieved = self.reference(nodes, k)
+                self.assertGreaterEqual(achieved, Decimal("0.9999"))
+                if k > 2:
+                    self.assertLess(self.reference(nodes, k-1), Decimal("0.9999"))
+                self.assertAlmostEqual(result["achieved_availability_simulated"], float(achieved), delta=5.1e-9)
+                self.assertEqual(sum(result["spare_placement_by_domain"].values()), k)
+                self.assertTrue(result["domain_spread_compliant"])
+
+    def test_larger_pools_and_higher_targets_never_reduce_spares(self):
+        counts = [self.size(n)["spare_nodes"] for n in (1, 64, 1024, 8192, 16384, 65536)]
+        self.assertEqual(counts, sorted(counts))
+        targets = [self.size(8192, n)["spare_nodes"] for n in (1, 2, 3, 3.5, 4, 5, 6)]
+        self.assertEqual(targets, sorted(targets))
+
+    def test_unsupported_scale_refuses_and_recovers(self):
+        for nodes in (1_000_001, 10**400):
+            with self.subTest(nodes=nodes), self.assertRaisesRegex(ValueError, "coherent_nodes"):
+                self.size(nodes)
+        self.assertEqual(self.size(1024)["spare_nodes"], 32)
 
 
 class TestDimaggiReserve(unittest.TestCase):
