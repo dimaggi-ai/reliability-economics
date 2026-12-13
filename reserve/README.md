@@ -19,8 +19,12 @@ blank or unknown name raises `FabricQualificationError` with reason
 `unqualified_scale_out_fabric` before any cutover transition.
 
 [S] The [name table](hotswap_controller.py) retains simulated reference
-metadata for compatibility. Only the four supplied raw values enter the
-workload check. For example, even with `infiniband_xdr`, a supplied
+metadata for compatibility. The table and each row are read-only.
+For an editable copy, use
+`row = dict(reserve.QUALIFYING_SCALE_OUT_FABRICS["infiniband_ndr"])`.
+
+[S] Only the four supplied raw values enter the
+[workload check](hotswap_controller.py). For example, even with `infiniband_xdr`, a supplied
 150 Gbit/s per accelerator at 2:1 oversubscription gives 75 Gbit/s and
 fails a 100 Gbit/s minimum with `scale_out`. Spare rail verification uses
 the supplied line rate.

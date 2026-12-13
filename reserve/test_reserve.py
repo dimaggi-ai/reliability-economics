@@ -268,6 +268,21 @@ class TestFabricNames(unittest.TestCase):
             post_cutover_goodput_ratio=0.93, **kwargs,
         )
 
+    def test_name_table_and_rows_are_read_only(self):
+        names = hotswap_controller.QUALIFYING_SCALE_OUT_FABRICS
+        with self.assertRaises(TypeError):
+            names["infiniband_ndr"] = {}  # type: ignore[index]
+        for name in sorted(self.NAMES):
+            with self.subTest(name=name):
+                row = names[name]
+                expected = dict(row)
+                with self.assertRaises(TypeError):
+                    row["bw_gbps_per_gpu"] = 1  # type: ignore[index]
+                local = dict(row)
+                local["bw_gbps_per_gpu"] = 1
+                self.assertNotEqual(local, expected)
+                self.assertEqual(names[name], expected)
+
     def test_names_normalize_and_never_supply_numeric_values(self):
         names = hotswap_controller.QUALIFYING_SCALE_OUT_FABRICS
         self.assertEqual(set(names), self.NAMES)

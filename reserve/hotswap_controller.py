@@ -41,41 +41,41 @@ GENESIS_HASH = "0" * 64
 # Only these names are eligible. The original simulated reference metadata
 # (2026-12-08) is retained for callers, never used to size or qualify a pool.
 QUALIFYING_SCALE_OUT_FABRICS: Mapping[str, Mapping[str, Any]] = MappingProxyType({
-    "infiniband_ndr": {
+    "infiniband_ndr": MappingProxyType({
         "bw_gbps_per_gpu": 400.0,
         "oversubscription": "1:1",
         "congestion_control": "adaptive_routing_cc",
         "scale_up_domain": "nvlink_nvswitch",
         "baseline_goodput_ratio": 0.94,
-    },
-    "infiniband_xdr": {
+    }),
+    "infiniband_xdr": MappingProxyType({
         "bw_gbps_per_gpu": 800.0,
         "oversubscription": "1:1",
         "congestion_control": "adaptive_routing_cc",
         "scale_up_domain": "nvlink_nvswitch",
         "baseline_goodput_ratio": 0.96,
-    },
-    "roce_v2_dcqcn": {
+    }),
+    "roce_v2_dcqcn": MappingProxyType({
         "bw_gbps_per_gpu": 400.0,
         "oversubscription": "1:1",
         "congestion_control": "dcqcn_ecn_pfc",
         "scale_up_domain": "nvlink_nvswitch",
         "baseline_goodput_ratio": 0.90,
-    },
-    "ultra_ethernet": {
+    }),
+    "ultra_ethernet": MappingProxyType({
         "bw_gbps_per_gpu": 400.0,
         "oversubscription": "1:1",
         "congestion_control": "uec_packet_spray",
         "scale_up_domain": "ualink",
         "baseline_goodput_ratio": 0.93,
-    },
-    "tpu_ici_ocs": {
+    }),
+    "tpu_ici_ocs": MappingProxyType({
         "bw_gbps_per_gpu": 400.0,
         "oversubscription": "1:1",
         "congestion_control": "optical_circuit_switch",
         "scale_up_domain": "tpu_ici_slice",
         "baseline_goodput_ratio": 0.95,
-    },
+    }),
 })
 
 # Dated reliability & ETTR model assumptions (2026-12-12, SIMULATED).
