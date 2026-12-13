@@ -667,6 +667,7 @@ class TestDimaggiReserve(unittest.TestCase):
             (False, 400, "healthy=False"),
             (False, 200, "healthy=False, link_gbps=200.0 < required=400.0"),
             (True, 200, "link_gbps=200.0 < required=400.0"),
+            (True, -0.0, "link_gbps=0.0 < required=400.0"),
             (True, 400, None),
             (True, 800, None),
         ):
@@ -684,6 +685,7 @@ class TestDimaggiReserve(unittest.TestCase):
                 check = json.loads(result.receipts[1].details_json)
                 self.assertIs(check["spare_fabric_healthy"], healthy)
                 self.assertEqual(check["spare_rail_link_gbps"], rail)
+                self.assertEqual(math.copysign(1, check["spare_rail_link_gbps"]), math.copysign(1, rail))
                 self.assertEqual(check["required_bw_gbps"], 400.0)
                 if failures is None:
                     self.assertEqual(result.final_state, HotSwapState.COMPLETE)
@@ -732,6 +734,64 @@ class TestDimaggiReserve(unittest.TestCase):
                 "ROLLBACK",
             ],
         )
+
+    def test_goodput_receipts_distinguish_adjacent_values_and_recover(self) -> None:
+        sm = HotSwapStateMachine(cluster_id="synthetic")
+        below = math.nextafter(0.85, 0.0)
+        above = math.nextafter(0.85, 1.0)
+        for observed, threshold, comparison in (
+            (0.71, 0.85, "0.7100 below threshold 0.8500"),
+            (0.84999, 0.85, "0.84999 below threshold 0.85"),
+            (below, 0.85, f"{below!r} below threshold 0.85"),
+            (0.85, above, f"0.85 below threshold {above!r}"),
+            (0.85, 0.85, None),
+            (above, 0.85, None),
+        ):
+            with self.subTest(observed=observed, threshold=threshold):
+                result = sm.execute_cutover(
+                    faulty_node_id="faulty", spare_node_id="spare",
+                    single_coherent_fabric=True, **QUALIFIED_NDR_FABRIC,
+                    workload_requirements=TEST_RESERVE_REQUIREMENTS,
+                    spare_fabric_healthy=True, spare_rail_link_gbps=400,
+                    checkpoint_drain_ok=True, post_cutover_goodput_ratio=observed,
+                    min_goodput_threshold=threshold,
+                )
+                self.assertTrue(verify_receipt_chain(result.receipts))
+                self.assertEqual(result.receipts[-2].to_state, "VERIFY_GOODPUT")
+                self.assertEqual(json.loads(result.receipts[-2].details_json), {
+                    "post_cutover_goodput_ratio": observed, "min_goodput_threshold": threshold,
+                })
+                if comparison is None:
+                    self.assertEqual(result.final_state, HotSwapState.COMPLETE)
+                    self.assertIsNone(result.rollback_reason)
+                    continue
+                self.assertEqual(result.final_state, HotSwapState.ROLLBACK)
+                self.assertIn(comparison, result.rollback_reason)
+                self.assertEqual(json.loads(result.receipts[-1].details_json)["reason"], result.rollback_reason)
+
+    def test_failed_checkpoint_drain_aborts_promotion_then_recovers(self) -> None:
+        sm = HotSwapStateMachine(cluster_id="synthetic")
+        inputs = dict(
+            faulty_node_id="faulty", spare_node_id="spare",
+            single_coherent_fabric=True, **QUALIFIED_NDR_FABRIC,
+            workload_requirements=TEST_RESERVE_REQUIREMENTS,
+            spare_fabric_healthy=True, spare_rail_link_gbps=400,
+            post_cutover_goodput_ratio=0.90,
+        )
+        result = sm.execute_cutover(**inputs, checkpoint_drain_ok=False)
+        self.assertTrue(verify_receipt_chain(result.receipts))
+        self.assertEqual([r.to_state for r in result.receipts], [
+            "DETECT", "VERIFY_SPARE_FABRIC", "CORDON_FAULTY", "CHECKPOINT_DRAIN", "ROLLBACK",
+        ])
+        self.assertEqual(result.receipts[-2].outcome, "FAILED")
+        self.assertEqual(result.rollback_reason, "Checkpoint drain failed for faulty node 'faulty'")
+        self.assertEqual(json.loads(result.receipts[-1].details_json), {
+            "reason": result.rollback_reason, "action": "uncordon_faulty_abort_promotion",
+        })
+        retry = sm.execute_cutover(**inputs, checkpoint_drain_ok=True)
+        self.assertEqual(retry.final_state, HotSwapState.COMPLETE)
+        self.assertIsNone(retry.rollback_reason)
+        self.assertTrue(verify_receipt_chain(retry.receipts))
 
     def test_refuses_multisite_and_unqualified_fabrics(self) -> None:
         # Multi-site refusal in sizing

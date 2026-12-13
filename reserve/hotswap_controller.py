@@ -645,7 +645,8 @@ class HotSwapStateMachine:
             if not spare_fabric_healthy:
                 failures.append("healthy=False")
             if not rail_ok:
-                failures.append(f"link_gbps={rail_gbps} < required={required_bw}")
+                displayed_rail = 0.0 if rail_gbps == 0 else rail_gbps
+                failures.append(f"link_gbps={displayed_rail} < required={required_bw}")
             reason = f"Spare '{spare_node_id}' failed fabric/rail verification ({', '.join(failures)})"
             self._transition(
                 HotSwapState.ROLLBACK,
@@ -694,9 +695,14 @@ class HotSwapStateMachine:
             },
         )
         if not goodput_ok:
+            observed_text = f"{post_goodput:.4f}"
+            threshold_text = f"{threshold:.4f}"
+            if observed_text == threshold_text:
+                # Keep distinct ratios distinguishable even one float apart.
+                observed_text, threshold_text = repr(post_goodput), repr(threshold)
             reason = (
-                f"Post-cutover goodput {post_goodput:.4f} below threshold "
-                f"{threshold:.4f}; demoting spare '{spare_node_id}'"
+                f"Post-cutover goodput {observed_text} below threshold "
+                f"{threshold_text}; demoting spare '{spare_node_id}'"
             )
             self._transition(
                 HotSwapState.ROLLBACK,
