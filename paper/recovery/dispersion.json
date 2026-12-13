@@ -1,0 +1,42 @@
+{
+  "evidence": "SIMULATED",
+  "as_of": "2026-12-13",
+  "source_revision": "16ff30c8c1ca93028964d4eaeca9514ccf03ce11",
+  "source_sha256": {
+    "sim/reliability_sim.py": "0bb7f1cd9c90ea942b7783d1e07a3f6c82f1e06bd89b3f01ce2046805a5f63c3",
+    "sim/run.py": "80fc353758f1d077b20d0abb1caa1348672296f30938986936e56c2284fb547a",
+    "results/results.csv": "fe0cebc8145dac53339ca32d1536cc21239c575baf863cc775fd6400f31a003b"
+  },
+  "policy": "auto-spares-ckpt",
+  "metric": "Productive share of reserved hours (pct = percent, pp = percentage points)",
+  "first_seed": 0,
+  "last_seed": 127,
+  "pairs_per_scenario": 128,
+  "baseline_prefix_seeds": 8,
+  "results": {
+    "independent": {
+      "mean_8_pct": 86.670469,
+      "mean_32_pct": 85.702109,
+      "sample_sd_8_pp": 0.680978,
+      "sample_sd_32_pp": 0.646213,
+      "mean_32_minus_8_pp": -0.968359,
+      "paired_sample_sd_pp": 0.12649,
+      "paired_mcse_pp": 0.01118,
+      "positive_pairs": 0,
+      "negative_pairs": 128,
+      "tied_pairs": 0
+    },
+    "rack-bursts-b16": {
+      "mean_8_pct": 87.548828,
+      "mean_32_pct": 89.974453,
+      "sample_sd_8_pp": 1.468793,
+      "sample_sd_32_pp": 0.547757,
+      "mean_32_minus_8_pp": 2.425625,
+      "paired_sample_sd_pp": 1.288346,
+      "paired_mcse_pp": 0.113875,
+      "positive_pairs": 124,
+      "negative_pairs": 4,
+      "tied_pairs": 0
+    }
+  }
+}
