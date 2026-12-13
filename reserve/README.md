@@ -12,3 +12,13 @@ Coherent-cluster N+K hot-swap spare pool sizing across failure domains + determi
 For N active nodes and K spares, the simulation uses independent failure probability 0.015 for all N + K nodes. It estimates the probability of at most K failures by summing relative binomial weights outward from the mode. Binary search selects the smallest K that reaches the target, with at least one spare and at least two for four or more nines. Each additional spare adds at most one failure, so coverage cannot decrease.
 
 Each sizing count (`coherent_nodes`, `gpus_per_node`, `failure_domains`) is limited to 1,000,000 to bound calculation work and the explicit placement map. Larger inputs raise a field-specific `ValueError`. Failure domains control placement. The probability model omits correlated failures. All results are simulated and cannot certify availability.
+
+## Unit costs
+
+[S] The [simulated cost calculation](hotswap_controller.py) divides the raw
+GPU-hour price by the baseline goodput ratio. The overhead per useful
+GPU-hour is that unit cost multiplied by K/N. The total is the sum of
+the two. Each ratio is converted to floating point once, without rounding
+to a currency precision. A result outside the positive finite range raises
+`ValueError`. Round only for display, keeping the returned values for
+comparisons.
