@@ -46,6 +46,26 @@ The eight spare nodes are an additional 64 GPUs, charged $115,200 over 720 hours
 
 Meta's Llama 3 report and RSC reliability study establish the fault rates and the ETTR/MTTF framing; ByteDance's MegaScale and ByteRobust the overlapped/every-step checkpoint regime; CheckFreq, Gemini, and just-in-time checkpointing the cadence–overlap design space; Young and Daly the checkpoint optimum. This work's contribution is the regime-aware *economic* comparison across policies, priced and validated, rather than a single system's headline.
 
+### Does the next block of spares pay for its reserved time?
+
+[S] **Question and method.** Hold the recovery policy fixed at `auto-spares-ckpt` and compare the same increments in both [committed regimes](recovery/README.md). The numerator is productive time. The denominator includes all active and spare accelerator-hours. We use the CSV’s rounded eight-seed summaries, with zero spares as the baseline. All values are **SIMULATED**.
+
+![Productive share of the reserved envelope by spare count and failure pattern](recovery/plot.svg)
+
+[S] **Result.** Going from eight to 32 spares reduces the productive share from 87.0% to 85.9% under independent failures. With rack bursts it increases from 88.3% to 90.4%. The sign of the incremental effect changes despite an identical policy. The [machine-readable values](recovery/values.json) include the zero- and two-spare controls.
+
+[S] **Empirical boundary.** [Dubey et al., revision 3, §3.3.4](https://arxiv.org/abs/2407.21783v3) recorded 419 unexpected interruptions over 54 days. [From Detection to Recovery, revision 5](https://arxiv.org/abs/2605.09370v5) studies training sessions through operational logs. [J] A count per window cannot identify the distribution of simultaneous node losses. The observed count supplies context only.
+
+[J] **Threats.** These are contrasts within two modeled regimes. The averages cannot establish seed-level dispersion or significance. Changing repair speed, the location of spare nodes, or checkpoint access could reverse either comparison. A spare outside a qualifying fabric is ineligible. No measured reserve size follows from the plot.
+
+**Reproduce in three commands** (repository root, Python 3.10+)
+
+```sh
+python3 paper/recovery/run.py
+python3 paper/recovery/run.py --check
+python3 -m unittest discover -s paper/recovery
+```
+
 ## 6. What a skeptic should attack
 
 Deterministic blast radius and point recovery times (real distributions are heavy-tailed); progress linear in usable width above the legal-shape floor; one training job with no inter-job scheduling and no inference; SDC and stragglers modelled as economic regimes, not devices; and a base rate calibrated to public snapshots. Phase structure and specific cell values remain conditional on these assumptions; every calibration value is an exposed input.
