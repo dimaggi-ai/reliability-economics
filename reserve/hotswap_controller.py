@@ -628,7 +628,8 @@ class HotSwapStateMachine:
         )
 
         # 2. VERIFY_SPARE_FABRIC
-        fabric_ok = spare_fabric_healthy and (rail_gbps >= required_bw)
+        rail_ok = rail_gbps >= required_bw
+        fabric_ok = spare_fabric_healthy and rail_ok
         self._transition(
             HotSwapState.VERIFY_SPARE_FABRIC,
             "OK" if fabric_ok else "FAILED",
@@ -640,10 +641,12 @@ class HotSwapStateMachine:
             },
         )
         if not fabric_ok:
-            reason = (
-                f"Spare '{spare_node_id}' failed fabric/rail verification "
-                f"(healthy={spare_fabric_healthy}, link_gbps={rail_gbps} < required={required_bw})"
-            )
+            failures = []
+            if not spare_fabric_healthy:
+                failures.append("healthy=False")
+            if not rail_ok:
+                failures.append(f"link_gbps={rail_gbps} < required={required_bw}")
+            reason = f"Spare '{spare_node_id}' failed fabric/rail verification ({', '.join(failures)})"
             self._transition(
                 HotSwapState.ROLLBACK,
                 "ROLLED_BACK",

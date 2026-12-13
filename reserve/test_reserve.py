@@ -660,6 +660,46 @@ class TestDimaggiReserve(unittest.TestCase):
         self.assertNotIn("CORDON_FAULTY", visited)
         self.assertNotIn("PROMOTE_SPARE", visited)
 
+    def test_spare_rollback_receipt_names_only_failed_checks_then_recovers(self) -> None:
+        sm = HotSwapStateMachine(cluster_id="synthetic")
+        for healthy, rail, failures in (
+            (False, 800, "healthy=False"),
+            (False, 400, "healthy=False"),
+            (False, 200, "healthy=False, link_gbps=200.0 < required=400.0"),
+            (True, 200, "link_gbps=200.0 < required=400.0"),
+            (True, 400, None),
+            (True, 800, None),
+        ):
+            with self.subTest(healthy=healthy, rail=rail):
+                result = sm.execute_cutover(
+                    faulty_node_id="faulty", spare_node_id="spare",
+                    single_coherent_fabric=True, **QUALIFIED_NDR_FABRIC,
+                    workload_requirements=TEST_RESERVE_REQUIREMENTS,
+                    spare_fabric_healthy=healthy, spare_rail_link_gbps=rail,
+                    checkpoint_drain_ok=True, post_cutover_goodput_ratio=0.94,
+                )
+                self.assertTrue(result.chain_valid)
+                self.assertTrue(verify_receipt_chain(result.receipts))
+                self.assertEqual(result.chain_head_hash, result.receipts[-1].receipt_hash)
+                check = json.loads(result.receipts[1].details_json)
+                self.assertIs(check["spare_fabric_healthy"], healthy)
+                self.assertEqual(check["spare_rail_link_gbps"], rail)
+                self.assertEqual(check["required_bw_gbps"], 400.0)
+                if failures is None:
+                    self.assertEqual(result.final_state, HotSwapState.COMPLETE)
+                    self.assertIsNone(result.rollback_reason)
+                    continue
+                self.assertEqual(result.final_state, HotSwapState.ROLLBACK)
+                self.assertEqual([r.to_state for r in result.receipts],
+                                 ["DETECT", "VERIFY_SPARE_FABRIC", "ROLLBACK"])
+                reason = f"Spare 'spare' failed fabric/rail verification ({failures})"
+                self.assertEqual(result.rollback_reason, reason)
+                receipt = result.receipts[-1]
+                details = json.loads(receipt.details_json)
+                self.assertEqual(details, {"action": "abort_before_cordon", "reason": reason})
+                tampered = replace(receipt, details_json=receipt.details_json.replace(reason, "changed"))
+                self.assertFalse(verify_receipt_chain((*result.receipts[:-1], tampered)))
+
     def test_automatic_rollback_on_low_post_cutover_goodput(self) -> None:
         sm = HotSwapStateMachine(cluster_id="cluster-roce-01")
         result = sm.execute_cutover(
