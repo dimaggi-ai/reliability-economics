@@ -100,6 +100,13 @@ class FabricQualificationError(ValueError):
         super().__init__(detail)
 
 
+def _validate_identifier(value: Any, name: str) -> str:
+    """Require a non-empty printable identifier with no control characters."""
+    if not isinstance(value, str) or not str.isprintable(value) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty printable string")
+    return value.strip()
+
+
 def _validate_positive_int(value: Any, name: str, minimum: int = 1) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer, got {type(value).__name__}")
@@ -458,13 +465,40 @@ class HotSwapResult:
     chain_head_hash: str
 
 
+_ALLOWED_TRANSITIONS: Mapping[str, frozenset[str]] = MappingProxyType({
+    HotSwapState.IDLE.value: frozenset({HotSwapState.DETECT.value}),
+    HotSwapState.DETECT.value: frozenset({HotSwapState.VERIFY_SPARE_FABRIC.value}),
+    HotSwapState.VERIFY_SPARE_FABRIC.value: frozenset({
+        HotSwapState.CORDON_FAULTY.value,
+        HotSwapState.ROLLBACK.value,
+    }),
+    HotSwapState.CORDON_FAULTY.value: frozenset({HotSwapState.CHECKPOINT_DRAIN.value}),
+    HotSwapState.CHECKPOINT_DRAIN.value: frozenset({
+        HotSwapState.PROMOTE_SPARE.value,
+        HotSwapState.ROLLBACK.value,
+    }),
+    HotSwapState.PROMOTE_SPARE.value: frozenset({HotSwapState.VERIFY_GOODPUT.value}),
+    HotSwapState.VERIFY_GOODPUT.value: frozenset({
+        HotSwapState.COMPLETE.value,
+        HotSwapState.ROLLBACK.value,
+    }),
+})
+
+
 def verify_receipt_chain(receipts: Sequence[StepReceipt]) -> bool:
-    """Verify monotonic sequence numbers, prev_hash links, and SHA-256 digests."""
+    """Verify sequence numbers, legal state transitions, prev_hash links, and SHA-256 digests."""
     if not receipts:
         return False
     expected_prev = GENESIS_HASH
+    expected_from = HotSwapState.IDLE.value
     for idx, receipt in enumerate(receipts, start=1):
+        if not isinstance(receipt, StepReceipt):
+            return False
         if receipt.seq != idx:
+            return False
+        if receipt.from_state != expected_from:
+            return False
+        if receipt.to_state not in _ALLOWED_TRANSITIONS.get(receipt.from_state, frozenset()):
             return False
         if receipt.prev_hash != expected_prev:
             return False
@@ -480,6 +514,7 @@ def verify_receipt_chain(receipts: Sequence[StepReceipt]) -> bool:
         if receipt.receipt_hash != expected_hash:
             return False
         expected_prev = receipt.receipt_hash
+        expected_from = receipt.to_state
     return True
 
 
@@ -497,9 +532,7 @@ class HotSwapStateMachine:
     """
 
     def __init__(self, cluster_id: str = "coherent-cluster-01") -> None:
-        if not isinstance(cluster_id, str) or not cluster_id.strip():
-            raise ValueError("cluster_id must be a non-empty string")
-        self.cluster_id = cluster_id.strip()
+        self.cluster_id = _validate_identifier(cluster_id, "cluster_id")
         self._state: HotSwapState = HotSwapState.IDLE
         self._receipts: list[StepReceipt] = []
 
@@ -571,12 +604,12 @@ class HotSwapStateMachine:
         (no defaults), verified through ``_validate_coherent_fabric`` ->
         ``check_workload_requirements`` (Contract v1).
         """
-        if not isinstance(faulty_node_id, str) or not faulty_node_id.strip():
-            raise ValueError("faulty_node_id must be a non-empty string")
-        if not isinstance(spare_node_id, str) or not spare_node_id.strip():
-            raise ValueError("spare_node_id must be a non-empty string")
-        if faulty_node_id.strip() == spare_node_id.strip():
+        faulty_id = _validate_identifier(faulty_node_id, "faulty_node_id")
+        spare_id = _validate_identifier(spare_node_id, "spare_node_id")
+        if faulty_id == spare_id:
             raise ValueError("spare_node_id must be distinct from faulty_node_id")
+        faulty_node_id = faulty_id
+        spare_node_id = spare_id
 
         fabric_summary = _validate_coherent_fabric(
             single_coherent_fabric=single_coherent_fabric,

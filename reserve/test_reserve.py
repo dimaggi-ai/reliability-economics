@@ -1048,6 +1048,91 @@ class TestDimaggiReserve(unittest.TestCase):
         # Empty chain must fail
         self.assertFalse(verify_receipt_chain([]))
 
+    def test_receipt_chain_rejects_illegal_state_jumps_and_non_receipts(self) -> None:
+        """Hash-consistent forged chains that skip safety steps must fail verification."""
+        def _make_step(seq: int, from_state: str, to_state: str, prev_hash: str) -> hotswap_controller.StepReceipt:
+            details_json = json.dumps({"step": seq}, sort_keys=True, separators=(",", ":"))
+            ts = "2026-12-22T00:00:00+00:00"
+            digest = hotswap_controller._compute_receipt_hash(
+                seq=seq,
+                timestamp_utc=ts,
+                from_state=from_state,
+                to_state=to_state,
+                outcome="OK",
+                details_json=details_json,
+                prev_hash=prev_hash,
+            )
+            return hotswap_controller.StepReceipt(
+                seq=seq,
+                timestamp_utc=ts,
+                from_state=from_state,
+                to_state=to_state,
+                outcome="OK",
+                details_json=details_json,
+                prev_hash=prev_hash,
+                receipt_hash=digest,
+            )
+
+        # Forged jump IDLE -> DETECT -> COMPLETE skipping CORDON_FAULTY and CHECKPOINT_DRAIN
+        s1 = _make_step(1, "IDLE", "DETECT", hotswap_controller.GENESIS_HASH)
+        s2_jump = _make_step(2, "DETECT", "COMPLETE", s1.receipt_hash)
+        self.assertFalse(verify_receipt_chain([s1, s2_jump]))
+
+        # Broken state continuity (from_state != previous to_state)
+        s2_discontinuous = _make_step(2, "VERIFY_SPARE_FABRIC", "CORDON_FAULTY", s1.receipt_hash)
+        self.assertFalse(verify_receipt_chain([s1, s2_discontinuous]))
+
+        # Chain starting outside IDLE
+        bad_start = _make_step(1, "DETECT", "VERIFY_SPARE_FABRIC", hotswap_controller.GENESIS_HASH)
+        self.assertFalse(verify_receipt_chain([bad_start]))
+
+        # Non-StepReceipt entries must fail cleanly
+        self.assertFalse(verify_receipt_chain(["not-a-receipt"]))  # type: ignore[list-item]
+
+    def test_printable_identifier_hygiene_and_trimming_recovery(self) -> None:
+        """Control characters are refused without clobbering prior receipts; trimmed IDs persist."""
+        for bad_cluster in ("cluster\x00bad", "cluster\nbad", "cluster\tbad", "   "):
+            with self.subTest(cluster_id=bad_cluster):
+                with self.assertRaises(ValueError):
+                    HotSwapStateMachine(cluster_id=bad_cluster)
+
+        sm = HotSwapStateMachine(cluster_id="  cluster-clean-01  ")
+        self.assertEqual(sm.cluster_id, "cluster-clean-01")
+        baseline = sm.execute_cutover(
+            faulty_node_id="  gpu-node-01  ",
+            spare_node_id="  gpu-spare-02  ",
+            single_coherent_fabric=True,
+            **QUALIFIED_NDR_FABRIC,
+            workload_requirements=TEST_RESERVE_REQUIREMENTS,
+            spare_fabric_healthy=True,
+            spare_rail_link_gbps=400.0,
+            checkpoint_drain_ok=True,
+            post_cutover_goodput_ratio=0.94,
+        )
+        self.assertTrue(baseline.succeeded)
+        self.assertEqual(baseline.faulty_node_id, "gpu-node-01")
+        self.assertEqual(baseline.spare_node_id, "gpu-spare-02")
+        detect_details = json.loads(baseline.receipts[0].details_json)
+        self.assertEqual(detect_details["faulty_node_id"], "gpu-node-01")
+        self.assertEqual(detect_details["spare_node_id"], "gpu-spare-02")
+
+        # Control-character node IDs are rejected without clobbering prior receipts.
+        for bad_faulty, bad_spare in (("node\x00a", "spare-1"), ("node-1", "spare\n2")):
+            with self.subTest(faulty=bad_faulty, spare=bad_spare):
+                with self.assertRaises(ValueError):
+                    sm.execute_cutover(
+                        faulty_node_id=bad_faulty,
+                        spare_node_id=bad_spare,
+                        single_coherent_fabric=True,
+                        **QUALIFIED_NDR_FABRIC,
+                        workload_requirements=TEST_RESERVE_REQUIREMENTS,
+                        spare_fabric_healthy=True,
+                        spare_rail_link_gbps=400.0,
+                        checkpoint_drain_ok=True,
+                        post_cutover_goodput_ratio=0.94,
+                    )
+                self.assertEqual(sm.receipts, baseline.receipts)
+
 
 if __name__ == "__main__":
     unittest.main()
