@@ -1,0 +1,16 @@
+{
+  "evidence": "SIMULATED \u00b7 fixed recovery policy",
+  "unit": "Productive share of reserved hours (%)",
+  "source_sha256": "fe0cebc8145dac53339ca32d1536cc21239c575baf863cc775fd6400f31a003b",
+  "as_of": "2026-12-13",
+  "results": {
+    "Independent, 0 spares": 23.5,
+    "Independent, 2 spares": 63.7,
+    "Independent, 8 spares": 87.0,
+    "Independent, 32 spares": 85.9,
+    "Rack bursts, 0 spares": 47.6,
+    "Rack bursts, 2 spares": 82.6,
+    "Rack bursts, 8 spares": 88.3,
+    "Rack bursts, 32 spares": 90.4
+  }
+}
