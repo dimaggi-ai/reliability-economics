@@ -58,7 +58,7 @@ def aggregate(rows: list[dict]) -> dict[str, dict]:
         sel = [r for r in rows if r["policy"] == policy]
         out = {}
         for key in sel[0]:
-            if isinstance(sel[0][key], (int, float)) and key != "seed":
+            if not isinstance(sel[0][key], bool) and isinstance(sel[0][key], (int, float)) and key != "seed":
                 vals = [r[key] for r in sel]
                 out[key] = statistics.mean(vals)
                 out[key + "_sd"] = statistics.stdev(vals) if len(vals) > 1 else 0.0
